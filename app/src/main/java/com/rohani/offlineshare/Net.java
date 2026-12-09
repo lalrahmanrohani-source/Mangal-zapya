@@ -1,0 +1,389 @@
+package com.rohani.offlineshare;
+
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.webkit.MimeTypeMap;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class Net {
+
+    public static final int PORT = 8988;
+    private static final int T_TEXT = 1;
+    private static final int T_FILE = 2;
+
+    public interface Listener {
+        void onStatus(boolean connected, String peer);
+        void onMessage(String text, boolean mine);
+        void onProgress(String text);
+    }
+
+    public static class Msg {
+        public final String text;
+        public final boolean mine;
+        Msg(String t, boolean m) { text = t; mine = m; }
+    }
+
+    private static final Net INSTANCE = new Net();
+    public static Net get() { return INSTANCE; }
+
+    public final List<Msg> history = new ArrayList<>();
+    public volatile boolean chatOpen = false;
+    public volatile String lastProgress = "";
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ExecutorService sender = Executors.newSingleThreadExecutor();
+    private final List<Listener> listeners = new CopyOnWriteArrayList<>();
+
+    private Context app;
+    private boolean started = false;
+    private Socket socket;
+    private volatile DataOutputStream out;
+    private volatile boolean connected = false;
+    private volatile String peer = "";
+
+    public void addListener(Listener l) { listeners.add(l); }
+    public void removeListener(Listener l) { listeners.remove(l); }
+    public boolean isConnected() { return connected; }
+    public String getPeer() { return peer; }
+
+    // ---------- server ----------
+    public synchronized void start(Context c) {
+        app = c.getApplicationContext();
+        if (started) return;
+        started = true;
+        new Thread(() -> {
+            try {
+                ServerSocket ss = new ServerSocket();
+                ss.setReuseAddress(true);
+                ss.bind(new InetSocketAddress(PORT));
+                while (true) {
+                    Socket s = ss.accept();
+                    try { attach(s); } catch (IOException e) { closeQuietly(s); }
+                }
+            } catch (IOException e) {
+                progress("سرور پیل نه شو: " + e.getMessage());
+            }
+        }).start();
+    }
+
+    // ---------- client ----------
+    public void connect(final String ip) {
+        progress("وصل کېږي...");
+        new Thread(() -> {
+            Socket s = new Socket();
+            try {
+                s.connect(new InetSocketAddress(ip, PORT), 5000);
+                attach(s);
+                progress("وصل شو ✅");
+            } catch (Exception e) {
+                closeQuietly(s);
+                progress("وصل نه شو. IP او وای‌فای وګورئ.");
+            }
+        }).start();
+    }
+
+    public void disconnect() {
+        new Thread(() -> {
+            synchronized (Net.this) { closeQuietly(socket); }
+        }).start();
+    }
+
+    private synchronized void attach(final Socket s) throws IOException {
+        s.setTcpNoDelay(true);
+        DataOutputStream o = new DataOutputStream(
+                new BufferedOutputStream(s.getOutputStream(), 65536));
+        final DataInputStream in = new DataInputStream(
+                new BufferedInputStream(s.getInputStream(), 65536));
+        Socket old = socket;
+        socket = s;
+        out = o;
+        closeQuietly(old);
+        status(true, s.getInetAddress().getHostAddress());
+        new Thread(() -> readLoop(s, in)).start();
+    }
+
+    private void readLoop(Socket s, DataInputStream in) {
+        try {
+            while (true) {
+                int type = in.readUnsignedByte();
+                if (type == T_TEXT) {
+                    int n = in.readInt();
+                    if (n < 0 || n > 1000000) throw new IOException("bad length");
+                    byte[] b = new byte[n];
+                    in.readFully(b);
+                    message(new String(b, StandardCharsets.UTF_8), false);
+                } else if (type == T_FILE) {
+                    receiveFile(in);
+                } else {
+                    throw new IOException("bad type");
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            closeQuietly(s);
+            synchronized (this) {
+                if (socket == s) {
+                    socket = null;
+                    out = null;
+                    status(false, "");
+                }
+            }
+        }
+    }
+
+    // ---------- send text ----------
+    public void sendText(final String text) {
+        sender.execute(() -> {
+            DataOutputStream o = out;
+            if (o == null) { progress("وصل نه یاست"); return; }
+            try {
+                byte[] b = text.getBytes(StandardCharsets.UTF_8);
+                o.writeByte(T_TEXT);
+                o.writeInt(b.length);
+                o.write(b);
+                o.flush();
+                message(text, true);
+            } catch (IOException e) {
+                progress("پیغام ونه لېږل شو");
+            }
+        });
+    }
+
+    // ---------- send file ----------
+    public void sendFile(final Uri uri) {
+        sender.execute(() -> {
+            DataOutputStream o = out;
+            if (o == null) { progress("وصل نه یاست"); return; }
+
+            String name = "file";
+            long size = -1;
+            try {
+                Cursor c = app.getContentResolver().query(uri, null, null, null, null);
+                if (c != null) {
+                    try {
+                        if (c.moveToFirst()) {
+                            int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                            int si = c.getColumnIndex(OpenableColumns.SIZE);
+                            if (ni >= 0 && c.getString(ni) != null) name = c.getString(ni);
+                            if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                        }
+                    } finally {
+                        c.close();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+
+            boolean header = false;
+            InputStream is = null;
+            try {
+                is = app.getContentResolver().openInputStream(uri);
+                if (is == null) throw new IOException("open failed");
+                o.writeByte(T_FILE);
+                o.writeUTF(name);
+                o.writeLong(size);
+                header = true;
+
+                byte[] buf = new byte[65536];
+                long done = 0, last = 0;
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    if (n == 0) continue;
+                    o.writeInt(n);
+                    o.write(buf, 0, n);
+                    done += n;
+                    long now = System.currentTimeMillis();
+                    if (now - last > 300) {
+                        last = now;
+                        progress("⬆ " + name + "  " + pct(done, size));
+                    }
+                }
+                o.writeInt(0);
+                o.flush();
+                progress("✅ ولېږل شو: " + name);
+                message("📤 " + name, true);
+            } catch (Exception e) {
+                if (header) {
+                    try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
+                }
+                progress("❌ ونه لېږل شو: " + name);
+            } finally {
+                if (is != null) {
+                    try { is.close(); } catch (IOException ignored) { }
+                }
+            }
+        });
+    }
+
+    // ---------- receive file -> Download folder ----------
+    private void receiveFile(DataInputStream in) throws IOException {
+        String name = in.readUTF().replaceAll("[\\\\/:*?\"<>|]", "_");
+        long size = in.readLong();
+
+        ContentResolver cr = app.getContentResolver();
+        Uri uri = null;
+        File file = null;
+        OutputStream os = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                int dot = name.lastIndexOf('.');
+                if (dot >= 0) {
+                    String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                    String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    if (mime != null) v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                }
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                os = cr.openOutputStream(uri);
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS);
+                dir.mkdirs();
+                file = new File(dir, name);
+                int i = 1;
+                while (file.exists()) file = new File(dir, "(" + (i++) + ") " + name);
+                os = new FileOutputStream(file);
+            }
+        } catch (Exception e) {
+            os = null;
+        }
+
+        byte[] buf = new byte[65536];
+        long done = 0, last = 0;
+        boolean ok = false;
+        try {
+            while (true) {
+                int n = in.readInt();
+                if (n == 0) { ok = (os != null); break; }
+                if (n == -1) break;
+                if (n < 0 || n > buf.length) throw new IOException("bad chunk");
+                in.readFully(buf, 0, n);
+                if (os != null) {
+                    try {
+                        os.write(buf, 0, n);
+                    } catch (IOException e) {
+                        try { os.close(); } catch (IOException ignored) { }
+                        os = null;
+                    }
+                }
+                done += n;
+                long now = System.currentTimeMillis();
+                if (now - last > 300) {
+                    last = now;
+                    progress("⬇ " + name + "  " + pct(done, size));
+                }
+            }
+        } finally {
+            if (os != null) {
+                try { os.close(); } catch (IOException ignored) { }
+            }
+            try {
+                if (ok) {
+                    if (uri != null) {
+                        ContentValues v = new ContentValues();
+                        v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        cr.update(uri, v, null, null);
+                    } else if (file != null) {
+                        MediaScannerConnection.scanFile(app,
+                                new String[]{file.getAbsolutePath()}, null, null);
+                    }
+                    progress("✅ ترلاسه شو او په Download کې ثبت شو: " + name);
+                    message("📥 " + name, false);
+                } else {
+                    if (uri != null) cr.delete(uri, null, null);
+                    if (file != null) file.delete();
+                    progress("❌ فایل بشپړ نه شو: " + name);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // ---------- helpers ----------
+    private static String pct(long done, long size) {
+        if (size > 0) return (done * 100 / size) + "%";
+        return (done / 1024) + " KB";
+    }
+
+    private void status(final boolean c, final String p) {
+        connected = c;
+        peer = p;
+        ui.post(() -> {
+            for (Listener l : listeners) l.onStatus(c, p);
+        });
+    }
+
+    private void message(final String t, final boolean mine) {
+        ui.post(() -> {
+            history.add(new Msg(t, mine));
+            for (Listener l : listeners) l.onMessage(t, mine);
+        });
+    }
+
+    private void progress(final String t) {
+        lastProgress = t;
+        ui.post(() -> {
+            for (Listener l : listeners) l.onProgress(t);
+        });
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s != null) {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    public static String localIp() {
+        String fallback = null;
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String n = ni.getName().toLowerCase(Locale.US);
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        if (n.contains("wlan") || n.contains("ap")) return a.getHostAddress();
+                        if (fallback == null) fallback = a.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback == null ? "پیدا نه شو" : fallback;
+    }
+}
