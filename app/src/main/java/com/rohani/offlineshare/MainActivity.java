@@ -6,6 +6,7 @@ import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -13,21 +14,28 @@ import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.text.InputType;
-import android.text.method.DigitsKeyListener;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import com.journeyapps.barcodescanner.IntentIntegrator;
+import com.journeyapps.barcodescanner.IntentResult;
+
+import java.util.ArrayList;
+import java.util.List;
+
 public class MainActivity extends Activity implements Net.Listener {
 
     private TextView statusView, ipView, progressView;
-    private EditText ipInput;
+    private ImageView qrView;
     private Ringtone ring;
 
     @Override
@@ -35,12 +43,7 @@ public class MainActivity extends Activity implements Net.Listener {
         super.onCreate(b);
         getWindow().setStatusBarColor(0xFF0D47A1);
         Net.get().start(this);
-
-        if (Build.VERSION.SDK_INT < 29
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
-        }
+        requestStartupPermissions();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -63,19 +66,28 @@ public class MainActivity extends Activity implements Net.Listener {
         box.addView(ipView);
         box.addView(statusView);
 
-        ipInput = new EditText(this);
-        ipInput.setHint("د بل موبایل IP (لکه 192.168.43.1)");
-        ipInput.setKeyListener(DigitsKeyListener.getInstance("0123456789."));
-        ipInput.setRawInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        box.addView(ipInput);
+        qrView = new ImageView(this);
+        qrView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrView.setBackground(round(0xFFEEEEEE, 12));
+        qrView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(dp(190), dp(190));
+        qp.gravity = Gravity.CENTER_HORIZONTAL;
+        qp.topMargin = dp(10);
+        box.addView(qrView, qp);
+
+        TextView hint = text("بل موبایل دا کوډ سکن کړي، یا تاسې د بل کوډ «QR سکن کړه» کېکاږئ",
+                13, 0xFF666666, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(dp(4), dp(8), dp(4), 0);
+        box.addView(hint);
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        Button connect = new Button(this);
-        connect.setText("وصل شه");
+        Button scan = new Button(this);
+        scan.setText("📷 QR سکن کړه");
         Button disconnect = new Button(this);
         disconnect.setText("پرې کړه");
-        btns.addView(connect, new LinearLayout.LayoutParams(0,
+        btns.addView(scan, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         btns.addView(disconnect, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -87,11 +99,7 @@ public class MainActivity extends Activity implements Net.Listener {
 
         root.addView(box);
 
-        connect.setOnClickListener(v -> {
-            String ip = ipInput.getText().toString().trim();
-            if (ip.isEmpty()) { toast("د بل موبایل IP ولیکئ"); return; }
-            Net.get().connect(ip);
-        });
+        scan.setOnClickListener(v -> scanQr());
         disconnect.setOnClickListener(v -> Net.get().disconnect());
 
         // ----- cards -----
@@ -141,12 +149,43 @@ public class MainActivity extends Activity implements Net.Listener {
         progressView.setText(Net.get().lastProgress);
     }
 
+    // ---------- permissions ----------
+    private void requestStartupPermissions() {
+        List<String> perms = new ArrayList<>();
+        if (Build.VERSION.SDK_INT < 29) {
+            perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+            perms.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+        } else {
+            perms.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            perms.add(Manifest.permission.NEARBY_WIFI_DEVICES);
+            perms.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        List<String> need = new ArrayList<>();
+        for (String p : perms) {
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
+        }
+        if (!need.isEmpty()) {
+            requestPermissions(need.toArray(new String[0]), 1);
+        }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
         new Thread(() -> {
             final String ip = Net.localIp();
-            runOnUiThread(() -> ipView.setText("ستاسو IP: " + ip));
+            final Bitmap qr = ip.equals("پیدا نه شو") ? null : makeQr("MZ1:" + ip);
+            runOnUiThread(() -> {
+                ipView.setText("ستاسو IP: " + ip);
+                if (qr != null) {
+                    qrView.setImageBitmap(qr);
+                    qrView.setVisibility(View.VISIBLE);
+                } else {
+                    qrView.setVisibility(View.GONE);
+                }
+            });
         }).start();
     }
 
@@ -157,25 +196,52 @@ public class MainActivity extends Activity implements Net.Listener {
         super.onDestroy();
     }
 
+    // ---------- QR ----------
+    private Bitmap makeQr(String content) {
+        try {
+            QRCodeWriter w = new QRCodeWriter();
+            BitMatrix m = w.encode(content, BarcodeFormat.QR_CODE, 500, 500);
+            Bitmap b = Bitmap.createBitmap(500, 500, Bitmap.Config.RGB_565);
+            for (int x = 0; x < 500; x++) {
+                for (int y = 0; y < 500; y++) {
+                    b.setPixel(x, y, m.get(x, y) ? Color.BLACK : Color.WHITE);
+                }
+            }
+            return b;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void scanQr() {
+        IntentIntegrator i = new IntentIntegrator(this);
+        i.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
+        i.setPrompt("د بل موبایل QR کوډ سکن کړئ");
+        i.setBeepEnabled(false);
+        i.setOrientationLocked(false);
+        i.initiateScan();
+    }
+
+    // ---------- cards ----------
     private void onCard(int id) {
         switch (id) {
             case 0:
                 startActivity(new Intent(this, ChatActivity.class));
                 break;
             case 1:
-                pick("image/*");
+                openMedia("photo");
                 break;
             case 2:
                 pick("*/*");
                 break;
             case 3:
-                pick("application/vnd.android.package-archive");
+                openMedia("app");
                 break;
             case 4:
-                pick("video/*");
+                openMedia("video");
                 break;
             case 5:
-                pick("audio/*");
+                openMedia("audio");
                 break;
             case 6:
                 startCall("voice");
@@ -187,6 +253,15 @@ public class MainActivity extends Activity implements Net.Listener {
                 about();
                 break;
         }
+    }
+
+    private void openMedia(String t) {
+        if (!Net.get().isConnected()) {
+            toast("لومړی له بل موبایل سره وصل شئ");
+            return;
+        }
+        startActivity(new Intent(this, MediaActivity.class)
+                .putExtra(MediaActivity.TYPE, t));
     }
 
     private void pick(String mime) {
@@ -208,6 +283,19 @@ public class MainActivity extends Activity implements Net.Listener {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        IntentResult r = IntentIntegrator.parseActivityResult(req, res, data);
+        if (r != null) {
+            if (r.getContents() != null) {
+                String c = r.getContents();
+                if (c.startsWith("MZ1:")) c = c.substring(4);
+                if (c.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+                    Net.get().connect(c);
+                } else {
+                    toast("دا د Mangal Zapya کوډ نه دی");
+                }
+            }
+            return;
+        }
         if (req != 100 || res != RESULT_OK || data == null) return;
         ClipData cd = data.getClipData();
         if (cd != null) {
@@ -222,7 +310,7 @@ public class MainActivity extends Activity implements Net.Listener {
     private void about() {
         new AlertDialog.Builder(this)
                 .setTitle("د اپ په اړه")
-                .setMessage("Mangal Zapya\nنسخه: 1.0\n\n"
+                .setMessage("Mangal Zapya\nنسخه: 1.1\n\n"
                         + "جوړوونکی: لعل الرحمن روحانی\n\n"
                         + "دا اپ پرته له انټرنېټ څخه د لوکل وای‌فای له لارې "
                         + "پیغامونه، عکسونه، فایلونه، اپلیکیشنونه، فلمونه، سندرې لېږي "
