@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.Ringtone;
+import android.media.RingtoneManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
@@ -26,6 +28,7 @@ public class MainActivity extends Activity implements Net.Listener {
 
     private TextView statusView, ipView, progressView;
     private EditText ipInput;
+    private Ringtone ring;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -44,7 +47,7 @@ public class MainActivity extends Activity implements Net.Listener {
         root.setPadding(dp(14), dp(14), dp(14), dp(14));
         root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
 
-        TextView title = text("آفلاین شریک", 24, 0xFF0D47A1, true);
+        TextView title = text("Mangal Zapya", 24, 0xFF0D47A1, true);
         title.setGravity(Gravity.CENTER);
         title.setPadding(0, dp(6), 0, dp(12));
         root.addView(title);
@@ -149,6 +152,7 @@ public class MainActivity extends Activity implements Net.Listener {
 
     @Override
     protected void onDestroy() {
+        stopRing();
         Net.get().removeListener(this);
         super.onDestroy();
     }
@@ -174,8 +178,10 @@ public class MainActivity extends Activity implements Net.Listener {
                 pick("audio/*");
                 break;
             case 6:
+                startCall("voice");
+                break;
             case 7:
-                toast("دا برخه په راتلونکي قدم کې اضافه کېږي");
+                startCall("video");
                 break;
             case 8:
                 about();
@@ -216,12 +222,59 @@ public class MainActivity extends Activity implements Net.Listener {
     private void about() {
         new AlertDialog.Builder(this)
                 .setTitle("د اپ په اړه")
-                .setMessage("آفلاین شریک\nنسخه: 1.0\n\n"
+                .setMessage("Mangal Zapya\nنسخه: 1.0\n\n"
                         + "جوړوونکی: لعل الرحمن روحانی\n\n"
                         + "دا اپ پرته له انټرنېټ څخه د لوکل وای‌فای له لارې "
-                        + "پیغامونه، عکسونه، فایلونه، اپلیکیشنونه، فلمونه او سندرې لېږي.")
+                        + "پیغامونه، عکسونه، فایلونه، اپلیکیشنونه، فلمونه، سندرې لېږي "
+                        + "او غږیز او ویډیو کالونه کوي.")
                 .setPositiveButton("سمه ده", null)
                 .show();
+    }
+
+    // ----- calls -----
+    private void startCall(String mode) {
+        if (!Net.get().isConnected()) { toast("لومړی له بل موبایل سره وصل شئ"); return; }
+        Intent i = new Intent(this, CallActivity.class);
+        i.putExtra("mode", mode);
+        startActivity(i);
+    }
+
+    @Override
+    public void onCall(String cmd) {
+        if (!cmd.startsWith("RING:")) return;
+        if (CallActivity.active != null) { Net.get().sendCall("BUSY"); return; }
+        final String mode = cmd.substring(5);
+        try {
+            ring = RingtoneManager.getRingtone(this,
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE));
+            ring.play();
+        } catch (Exception ignored) { }
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("نوی کال")
+                    .setMessage((mode.equals("video") ? "🎥 ویډیو کال" : "📞 غږیز کال")
+                            + " له " + Net.get().getPeer() + " څخه")
+                    .setCancelable(false)
+                    .setPositiveButton("قبوله کړه", (d, w) -> {
+                        stopRing();
+                        Intent i = new Intent(this, CallActivity.class);
+                        i.putExtra("mode", mode);
+                        i.putExtra("callee", true);
+                        startActivity(i);
+                    })
+                    .setNegativeButton("رد کړه", (d, w) -> {
+                        stopRing();
+                        Net.get().sendCall("REJECT");
+                    })
+                    .show();
+        } catch (Exception ignored) { }
+    }
+
+    private void stopRing() {
+        if (ring != null) {
+            try { ring.stop(); } catch (Exception ignored) { }
+            ring = null;
+        }
     }
 
     // ----- Net.Listener -----
