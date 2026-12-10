@@ -19,6 +19,7 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -29,6 +30,7 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,6 +39,8 @@ import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class Net {
 
@@ -44,6 +48,7 @@ public class Net {
     private static final int T_TEXT = 1;
     private static final int T_FILE = 2;
     private static final int T_CALL = 3;
+    private static final int T_PING = 4;
 
     public interface Listener {
         void onStatus(boolean connected, String peer);
@@ -65,8 +70,11 @@ public class Net {
     public volatile boolean chatOpen = false;
     public volatile String lastProgress = "";
 
+    public volatile boolean wantConnected = false;
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
 
     private Context app;
@@ -75,6 +83,9 @@ public class Net {
     private volatile DataOutputStream out;
     private volatile boolean connected = false;
     private volatile String peer = "";
+    private volatile String lastPeer = "";
+    private volatile long lastAlive = 0;
+    private volatile boolean reconnecting = false;
 
     public void addListener(Listener l) { listeners.add(l); }
     public void removeListener(Listener l) { listeners.remove(l); }
@@ -99,32 +110,73 @@ public class Net {
                 progress("سرور پیل نه شو: " + e.getMessage());
             }
         }).start();
+
+        pinger.scheduleAtFixedRate(() -> sender.execute(() -> {
+            DataOutputStream o = out;
+            if (o != null && connected && wantConnected) {
+                try {
+                    o.writeByte(T_PING);
+                    o.flush();
+                } catch (IOException ignored) { }
+            }
+        }), 5, 5, TimeUnit.SECONDS);
     }
 
     // ---------- client ----------
     public void connect(final String ip) {
+        wantConnected = true;
+        lastPeer = ip;
         progress("وصل کېږي...");
         new Thread(() -> {
-            Socket s = new Socket();
-            try {
-                s.connect(new InetSocketAddress(ip, PORT), 5000);
-                attach(s);
+            if (tryConnect(ip)) {
                 progress("وصل شو ✅");
-            } catch (Exception e) {
-                closeQuietly(s);
-                progress("وصل نه شو. IP او وای‌فای وګورئ.");
+            } else {
+                progress("وصل نه شو، بیا هڅېږي...");
+                autoReconnect();
             }
         }).start();
     }
 
+    private boolean tryConnect(String ip) {
+        Socket s = new Socket();
+        try {
+            s.connect(new InetSocketAddress(ip, PORT), 3000);
+            attach(s);
+            return true;
+        } catch (Exception e) {
+            closeQuietly(s);
+            return false;
+        }
+    }
+
+    private void autoReconnect() {
+        if (reconnecting) return;
+        reconnecting = true;
+        new Thread(() -> {
+            while (wantConnected && !connected && !lastPeer.isEmpty()) {
+                if (tryConnect(lastPeer)) {
+                    progress("✅ بیا وصل شو");
+                    break;
+                }
+                try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
+            }
+            reconnecting = false;
+        }).start();
+    }
+
     public void disconnect() {
+        wantConnected = false;
         new Thread(() -> {
             synchronized (Net.this) { closeQuietly(socket); }
+            if (app != null) KeepService.stop(app);
+            status(false, "");
         }).start();
     }
 
     private synchronized void attach(final Socket s) throws IOException {
         s.setTcpNoDelay(true);
+        s.setKeepAlive(true);
+        s.setSoTimeout(15000);
         DataOutputStream o = new DataOutputStream(
                 new BufferedOutputStream(s.getOutputStream(), 65536));
         final DataInputStream in = new DataInputStream(
@@ -133,14 +185,27 @@ public class Net {
         socket = s;
         out = o;
         closeQuietly(old);
-        status(true, s.getInetAddress().getHostAddress());
+        lastPeer = s.getInetAddress().getHostAddress();
+        wantConnected = true;
+        lastAlive = System.currentTimeMillis();
+        if (app != null) KeepService.start(app);
+        status(true, lastPeer);
         new Thread(() -> readLoop(s, in)).start();
     }
 
     private void readLoop(Socket s, DataInputStream in) {
         try {
             while (true) {
-                int type = in.readUnsignedByte();
+                int type;
+                try {
+                    type = in.readUnsignedByte();
+                } catch (SocketTimeoutException ste) {
+                    if (System.currentTimeMillis() - lastAlive > 20000) {
+                        throw new IOException("dead");
+                    }
+                    continue;
+                }
+                lastAlive = System.currentTimeMillis();
                 if (type == T_TEXT) {
                     int n = in.readInt();
                     if (n < 0 || n > 1000000) throw new IOException("bad length");
@@ -154,6 +219,8 @@ public class Net {
                     ui.post(() -> {
                         for (Listener l : listeners) l.onCall(cmd);
                     });
+                } else if (type == T_PING) {
+                    // keepalive
                 } else {
                     throw new IOException("bad type");
                 }
@@ -166,6 +233,11 @@ public class Net {
                     socket = null;
                     out = null;
                     status(false, "");
+                    if (wantConnected && !lastPeer.isEmpty()) {
+                        autoReconnect();
+                    } else if (app != null) {
+                        KeepService.stop(app);
+                    }
                 }
             }
         }
@@ -202,7 +274,7 @@ public class Net {
         });
     }
 
-    // ---------- send file ----------
+    // ---------- send file from Uri ----------
     public void sendFile(final Uri uri) {
         sender.execute(() -> {
             DataOutputStream o = out;
@@ -227,38 +299,17 @@ public class Net {
             } catch (Exception ignored) {
             }
 
-            boolean header = false;
             InputStream is = null;
             try {
                 is = app.getContentResolver().openInputStream(uri);
                 if (is == null) throw new IOException("open failed");
-                o.writeByte(T_FILE);
-                o.writeUTF(name);
-                o.writeLong(size);
-                header = true;
-
-                byte[] buf = new byte[65536];
-                long done = 0, last = 0;
-                int n;
-                while ((n = is.read(buf)) != -1) {
-                    if (n == 0) continue;
-                    o.writeInt(n);
-                    o.write(buf, 0, n);
-                    done += n;
-                    long now = System.currentTimeMillis();
-                    if (now - last > 300) {
-                        last = now;
-                        progress("⬆ " + name + "  " + pct(done, size));
-                    }
+                if (streamFile(o, is, name, size)) {
+                    progress("✅ ولېږل شو: " + name);
+                    message("📤 " + name, true);
+                } else {
+                    progress("❌ ونه لېږل شو: " + name);
                 }
-                o.writeInt(0);
-                o.flush();
-                progress("✅ ولېږل شو: " + name);
-                message("📤 " + name, true);
             } catch (Exception e) {
-                if (header) {
-                    try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
-                }
                 progress("❌ ونه لېږل شو: " + name);
             } finally {
                 if (is != null) {
@@ -266,6 +317,66 @@ public class Net {
                 }
             }
         });
+    }
+
+    // ---------- send file from path (for APK) ----------
+    public void sendPath(final String path, final String name) {
+        sender.execute(() -> {
+            DataOutputStream o = out;
+            if (o == null) { progress("وصل نه یاست"); return; }
+            File f = new File(path);
+            long size = f.length();
+            InputStream is = null;
+            try {
+                is = new BufferedInputStream(new FileInputStream(f), 65536);
+                if (streamFile(o, is, name, size)) {
+                    progress("✅ ولېږل شو: " + name);
+                    message("📤 " + name, true);
+                } else {
+                    progress("❌ ونه لېږل شو: " + name);
+                }
+            } catch (Exception e) {
+                progress("❌ ونه لېږل شو: " + name);
+            } finally {
+                if (is != null) {
+                    try { is.close(); } catch (IOException ignored) { }
+                }
+            }
+        });
+    }
+
+    // ---------- shared stream sender ----------
+    private boolean streamFile(DataOutputStream o, InputStream is, String name, long size) {
+        boolean header = false;
+        try {
+            o.writeByte(T_FILE);
+            o.writeUTF(name);
+            o.writeLong(size);
+            header = true;
+
+            byte[] buf = new byte[65536];
+            long done = 0, last = 0;
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                if (n == 0) continue;
+                o.writeInt(n);
+                o.write(buf, 0, n);
+                done += n;
+                long now = System.currentTimeMillis();
+                if (now - last > 300) {
+                    last = now;
+                    progress("⬆ " + name + "  " + pct(done, size));
+                }
+            }
+            o.writeInt(0);
+            o.flush();
+            return true;
+        } catch (IOException e) {
+            if (header) {
+                try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
+            }
+            return false;
+        }
     }
 
     // ---------- receive file -> Download folder ----------
