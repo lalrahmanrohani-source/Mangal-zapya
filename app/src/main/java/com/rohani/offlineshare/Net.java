@@ -268,4 +268,142 @@ public class Net {
         });
     }
 
-    // ---------- receive file -> Download
+    // ---------- receive file -> Download folder ----------
+    private void receiveFile(DataInputStream in) throws IOException {
+        String name = in.readUTF().replaceAll("[\\\\/:*?\"<>|]", "_");
+        long size = in.readLong();
+
+        ContentResolver cr = app.getContentResolver();
+        Uri uri = null;
+        File file = null;
+        OutputStream os = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                int dot = name.lastIndexOf('.');
+                if (dot >= 0) {
+                    String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                    String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                    if (mime != null) v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                }
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                os = cr.openOutputStream(uri);
+            } else {
+                File dir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS);
+                dir.mkdirs();
+                file = new File(dir, name);
+                int i = 1;
+                while (file.exists()) file = new File(dir, "(" + (i++) + ") " + name);
+                os = new FileOutputStream(file);
+            }
+        } catch (Exception e) {
+            os = null;
+        }
+
+        byte[] buf = new byte[65536];
+        long done = 0, last = 0;
+        boolean ok = false;
+        try {
+            while (true) {
+                int n = in.readInt();
+                if (n == 0) { ok = (os != null); break; }
+                if (n == -1) break;
+                if (n < 0 || n > buf.length) throw new IOException("bad chunk");
+                in.readFully(buf, 0, n);
+                if (os != null) {
+                    try {
+                        os.write(buf, 0, n);
+                    } catch (IOException e) {
+                        try { os.close(); } catch (IOException ignored) { }
+                        os = null;
+                    }
+                }
+                done += n;
+                long now = System.currentTimeMillis();
+                if (now - last > 300) {
+                    last = now;
+                    progress("⬇ " + name + "  " + pct(done, size));
+                }
+            }
+        } finally {
+            if (os != null) {
+                try { os.close(); } catch (IOException ignored) { }
+            }
+            try {
+                if (ok) {
+                    if (uri != null) {
+                        ContentValues v = new ContentValues();
+                        v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        cr.update(uri, v, null, null);
+                    } else if (file != null) {
+                        MediaScannerConnection.scanFile(app,
+                                new String[]{file.getAbsolutePath()}, null, null);
+                    }
+                    progress("✅ ترلاسه شو او په Download کې ثبت شو: " + name);
+                    message("📥 " + name, false);
+                } else {
+                    if (uri != null) cr.delete(uri, null, null);
+                    if (file != null) file.delete();
+                    progress("❌ فایل بشپړ نه شو: " + name);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // ---------- helpers ----------
+    private static String pct(long done, long size) {
+        if (size > 0) return (done * 100 / size) + "%";
+        return (done / 1024) + " KB";
+    }
+
+    private void status(final boolean c, final String p) {
+        connected = c;
+        peer = p;
+        ui.post(() -> {
+            for (Listener l : listeners) l.onStatus(c, p);
+        });
+    }
+
+    private void message(final String t, final boolean mine) {
+        ui.post(() -> {
+            history.add(new Msg(t, mine));
+            for (Listener l : listeners) l.onMessage(t, mine);
+        });
+    }
+
+    private void progress(final String t) {
+        lastProgress = t;
+        ui.post(() -> {
+            for (Listener l : listeners) l.onProgress(t);
+        });
+    }
+
+    private static void closeQuietly(Socket s) {
+        if (s != null) {
+            try { s.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    public static String localIp() {
+        String fallback = null;
+        try {
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String n = ni.getName().toLowerCase(Locale.US);
+                for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                    if (a instanceof Inet4Address && !a.isLoopbackAddress()) {
+                        if (n.contains("wlan") || n.contains("ap")) return a.getHostAddress();
+                        if (fallback == null) fallback = a.getHostAddress();
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return fallback == null ? "پیدا نه شو" : fallback;
+    }
+}
