@@ -127,6 +127,10 @@ public class ChatActivity extends Activity implements Net.Listener {
     public void onProgress(String text) {
     }
 
+    @Override
+    public void onCall(String cmd) {
+    }
+
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
     }
