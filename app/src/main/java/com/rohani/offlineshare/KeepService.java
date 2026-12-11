@@ -8,10 +8,12 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 public class KeepService extends Service {
 
     private static final String CH = "mz_conn";
+    private PowerManager.WakeLock wl;
 
     public static void start(Context c) {
         try {
@@ -29,6 +31,15 @@ public class KeepService extends Service {
 
     @Override
     public int onStartCommand(Intent i, int flags, int id) {
+        if (wl == null) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mz:keep");
+                wl.setReferenceCounted(false);
+                wl.acquire();
+            } catch (Exception ignored) { }
+        }
+
         Notification n;
         if (Build.VERSION.SDK_INT >= 26) {
             NotificationChannel ch = new NotificationChannel(
@@ -58,6 +69,15 @@ public class KeepService extends Service {
         Net.get().disconnect();
         stopSelf();
         super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (wl != null) {
+            try { wl.release(); } catch (Exception ignored) { }
+            wl = null;
+        }
+        super.onDestroy();
     }
 
     @Override
