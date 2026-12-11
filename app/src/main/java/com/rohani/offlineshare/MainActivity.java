@@ -26,13 +26,13 @@ import android.widget.Toast;
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.common.BitMatrix;
 import com.google.zxing.qrcode.QRCodeWriter;
-import com.journeyapps.barcodescanner.IntentIntegrator;
-import com.journeyapps.barcodescanner.IntentResult;
 
 import java.util.ArrayList;
 import java.util.List;
 
 public class MainActivity extends Activity implements Net.Listener {
+
+    private static final int REQ_SCAN = 200;
 
     private TextView statusView, ipView, progressView;
     private ImageView qrView;
@@ -210,12 +210,11 @@ public class MainActivity extends Activity implements Net.Listener {
     }
 
     private void scanQr() {
-        IntentIntegrator i = new IntentIntegrator(this);
-        i.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
-        i.setPrompt("د بل موبایل QR کوډ سکن کړئ");
-        i.setBeepEnabled(false);
-        i.setOrientationLocked(false);
-        i.initiateScan();
+        try {
+            startActivityForResult(new Intent(this, ScanActivity.class), REQ_SCAN);
+        } catch (Exception e) {
+            toast("سکن پیل نه شو");
+        }
     }
 
     private void onCard(int id) {
@@ -278,15 +277,16 @@ public class MainActivity extends Activity implements Net.Listener {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        IntentResult r = IntentIntegrator.parseActivityResult(req, res, data);
-        if (r != null) {
-            if (r.getContents() != null) {
-                String c = r.getContents();
-                if (c.startsWith("MZ1:")) c = c.substring(4);
-                if (c.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
-                    Net.get().connect(c);
-                } else {
-                    toast("دا د Mangal Zapya کوډ نه دی");
+        if (req == REQ_SCAN) {
+            if (res == RESULT_OK && data != null) {
+                String c = data.getStringExtra(ScanActivity.RESULT);
+                if (c != null) {
+                    if (c.startsWith("MZ1:")) c = c.substring(4);
+                    if (c.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+                        Net.get().connect(c);
+                    } else {
+                        toast("دا د Mangal Zapya کوډ نه دی");
+                    }
                 }
             }
             return;
