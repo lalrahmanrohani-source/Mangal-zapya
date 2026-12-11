@@ -36,11 +36,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Net {
 
@@ -49,6 +51,9 @@ public class Net {
     private static final int T_FILE = 2;
     private static final int T_CALL = 3;
     private static final int T_PING = 4;
+
+    private static final int CHUNK = 524288;      // 512 KB
+    private static final int SOCK_BUF = 2097152;  // 2 MB
 
     public interface Listener {
         void onStatus(boolean connected, String peer);
@@ -61,6 +66,12 @@ public class Net {
         public final String text;
         public final boolean mine;
         Msg(String t, boolean m) { text = t; mine = m; }
+    }
+
+    private static final class Chunk {
+        final byte[] data;
+        int len;
+        Chunk(byte[] d) { data = d; }
     }
 
     private static final Net INSTANCE = new Net();
@@ -76,6 +87,7 @@ public class Net {
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
+    private final ArrayBlockingQueue<byte[]> pool = new ArrayBlockingQueue<>(4);
 
     private Context app;
     private boolean started = false;
@@ -92,6 +104,24 @@ public class Net {
     public boolean isConnected() { return connected; }
     public String getPeer() { return peer; }
 
+    private byte[] takeBuf() {
+        byte[] b = pool.poll();
+        return b != null ? b : new byte[CHUNK];
+    }
+
+    private void retBuf(byte[] b) {
+        if (b != null && b.length == CHUNK) pool.offer(b);
+    }
+
+    private boolean putChunk(ArrayBlockingQueue<Chunk> q, Chunk c, AtomicBoolean alive) {
+        try {
+            while (alive.get()) {
+                if (q.offer(c, 200, TimeUnit.MILLISECONDS)) return true;
+            }
+        } catch (InterruptedException ignored) { }
+        return false;
+    }
+
     // ---------- server ----------
     public synchronized void start(Context c) {
         app = c.getApplicationContext();
@@ -101,6 +131,7 @@ public class Net {
             try {
                 ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
+                try { ss.setReceiveBufferSize(SOCK_BUF); } catch (Exception ignored) { }
                 ss.bind(new InetSocketAddress(PORT));
                 while (true) {
                     Socket s = ss.accept();
@@ -177,10 +208,13 @@ public class Net {
         s.setTcpNoDelay(true);
         s.setKeepAlive(true);
         s.setSoTimeout(15000);
+        try { s.setSendBufferSize(SOCK_BUF); } catch (Exception ignored) { }
+        try { s.setReceiveBufferSize(SOCK_BUF); } catch (Exception ignored) { }
+        try { s.setPerformancePreferences(0, 1, 2); } catch (Exception ignored) { }
         DataOutputStream o = new DataOutputStream(
-                new BufferedOutputStream(s.getOutputStream(), 65536));
+                new BufferedOutputStream(s.getOutputStream(), CHUNK));
         final DataInputStream in = new DataInputStream(
-                new BufferedInputStream(s.getInputStream(), 65536));
+                new BufferedInputStream(s.getInputStream(), CHUNK));
         Socket old = socket;
         socket = s;
         out = o;
@@ -301,8 +335,9 @@ public class Net {
 
             InputStream is = null;
             try {
-                is = app.getContentResolver().openInputStream(uri);
-                if (is == null) throw new IOException("open failed");
+                InputStream raw = app.getContentResolver().openInputStream(uri);
+                if (raw == null) throw new IOException("open failed");
+                is = new BufferedInputStream(raw, CHUNK);
                 if (streamFile(o, is, name, size)) {
                     progress("✅ ولېږل شو: " + name);
                     message("📤 " + name, true);
@@ -328,7 +363,7 @@ public class Net {
             long size = f.length();
             InputStream is = null;
             try {
-                is = new BufferedInputStream(new FileInputStream(f), 65536);
+                is = new BufferedInputStream(new FileInputStream(f), CHUNK);
                 if (streamFile(o, is, name, size)) {
                     progress("✅ ولېږل شو: " + name);
                     message("📤 " + name, true);
@@ -345,22 +380,69 @@ public class Net {
         });
     }
 
-    // ---------- shared stream sender ----------
-    private boolean streamFile(DataOutputStream o, InputStream is, String name, long size) {
+    // ---------- stream sender: disk reader + socket writer ----------
+    private boolean streamFile(final DataOutputStream o, final InputStream is,
+                               final String name, final long size) {
         boolean header = false;
+        Thread reader = null;
+        final AtomicBoolean alive = new AtomicBoolean(true);
         try {
             o.writeByte(T_FILE);
             o.writeUTF(name);
             o.writeLong(size);
             header = true;
 
-            byte[] buf = new byte[65536];
+            final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
+            reader = new Thread(() -> {
+                try {
+                    while (true) {
+                        Chunk c = new Chunk(takeBuf());
+                        int total = 0, n;
+                        while (total < CHUNK
+                                && (n = is.read(c.data, total, CHUNK - total)) != -1) {
+                            if (n > 0) total += n;
+                        }
+                        if (total == 0) {
+                            c.len = -1;
+                            putChunk(q, c, alive);
+                            return;
+                        }
+                        c.len = total;
+                        if (!putChunk(q, c, alive)) return;
+                        if (total < CHUNK) {
+                            Chunk end = new Chunk(new byte[0]);
+                            end.len = -1;
+                            putChunk(q, end, alive);
+                            return;
+                        }
+                    }
+                } catch (Exception e) {
+                    Chunk err = new Chunk(new byte[0]);
+                    err.len = -2;
+                    putChunk(q, err, alive);
+                }
+            });
+            reader.start();
+
             long done = 0, last = 0;
-            int n;
-            while ((n = is.read(buf)) != -1) {
-                if (n == 0) continue;
+            while (true) {
+                Chunk c = q.take();
+                int n = c.len;
+                if (n == -1) {
+                    retBuf(c.data);
+                    o.writeInt(0);
+                    o.flush();
+                    return true;
+                }
+                if (n == -2) {
+                    retBuf(c.data);
+                    o.writeInt(-1);
+                    o.flush();
+                    return false;
+                }
                 o.writeInt(n);
-                o.write(buf, 0, n);
+                o.write(c.data, 0, n);
+                retBuf(c.data);
                 done += n;
                 long now = System.currentTimeMillis();
                 if (now - last > 300) {
@@ -368,14 +450,14 @@ public class Net {
                     progress("⬆ " + name + "  " + pct(done, size));
                 }
             }
-            o.writeInt(0);
-            o.flush();
-            return true;
-        } catch (IOException e) {
+        } catch (Exception e) {
             if (header) {
                 try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
             }
             return false;
+        } finally {
+            alive.set(false);
+            if (reader != null) reader.interrupt();
         }
     }
 
@@ -401,7 +483,8 @@ public class Net {
                 v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
                 v.put(MediaStore.MediaColumns.IS_PENDING, 1);
                 uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                os = cr.openOutputStream(uri);
+                OutputStream raw = cr.openOutputStream(uri);
+                if (raw != null) os = new BufferedOutputStream(raw, CHUNK);
             } else {
                 File dir = Environment.getExternalStoragePublicDirectory(
                         Environment.DIRECTORY_DOWNLOADS);
@@ -409,29 +492,53 @@ public class Net {
                 file = new File(dir, name);
                 int i = 1;
                 while (file.exists()) file = new File(dir, "(" + (i++) + ") " + name);
-                os = new FileOutputStream(file);
+                os = new BufferedOutputStream(new FileOutputStream(file), CHUNK);
             }
         } catch (Exception e) {
             os = null;
         }
 
-        byte[] buf = new byte[65536];
+        final OutputStream fos = os;
+        final AtomicBoolean diskOk = new AtomicBoolean(os != null);
+        final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
+
+        Thread writer = new Thread(() -> {
+            try {
+                while (true) {
+                    Chunk c = q.take();
+                    int n = c.len;
+                    if (n <= 0) {
+                        retBuf(c.data);
+                        return;
+                    }
+                    if (diskOk.get() && fos != null) {
+                        try {
+                            fos.write(c.data, 0, n);
+                        } catch (IOException e) {
+                            diskOk.set(false);
+                        }
+                    }
+                    retBuf(c.data);
+                }
+            } catch (InterruptedException ignored) { }
+        });
+        writer.start();
+
+        boolean end = false;
         long done = 0, last = 0;
-        boolean ok = false;
         try {
             while (true) {
                 int n = in.readInt();
-                if (n == 0) { ok = (os != null); break; }
+                if (n == 0) { end = true; break; }
                 if (n == -1) break;
-                if (n < 0 || n > buf.length) throw new IOException("bad chunk");
-                in.readFully(buf, 0, n);
-                if (os != null) {
-                    try {
-                        os.write(buf, 0, n);
-                    } catch (IOException e) {
-                        try { os.close(); } catch (IOException ignored) { }
-                        os = null;
-                    }
+                if (n < 0 || n > CHUNK) throw new IOException("bad chunk");
+                Chunk c = new Chunk(takeBuf());
+                in.readFully(c.data, 0, n);
+                c.len = n;
+                try {
+                    q.put(c);
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
                 }
                 done += n;
                 long now = System.currentTimeMillis();
@@ -441,9 +548,16 @@ public class Net {
                 }
             }
         } finally {
+            try {
+                Chunk stop = new Chunk(new byte[0]);
+                stop.len = 0;
+                q.put(stop);
+            } catch (InterruptedException ignored) { }
+            try { writer.join(5000); } catch (InterruptedException ignored) { }
             if (os != null) {
                 try { os.close(); } catch (IOException ignored) { }
             }
+            boolean ok = end && diskOk.get();
             try {
                 if (ok) {
                     if (uri != null) {
