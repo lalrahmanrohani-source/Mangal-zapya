@@ -92,14 +92,26 @@ public class MainActivity extends Activity implements Net.Listener {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         box.addView(btns);
 
-        progressView = text("", 14, 0xFF555555, false);
+        progressView = text("", 15, 0xFF37474F, true);
         progressView.setPadding(0, dp(6), 0, 0);
         box.addView(progressView);
+
+        Button cancelTr = new Button(this);
+        cancelTr.setText("⏹ لغوه کړه");
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        cp.topMargin = dp(6);
+        box.addView(cancelTr, cp);
 
         root.addView(box);
 
         scan.setOnClickListener(v -> scanQr());
         disconnect.setOnClickListener(v -> Net.get().disconnect());
+        cancelTr.setOnClickListener(v -> {
+            Net.get().cancelTransfer();
+            toast("لغوه غوښتل شو");
+        });
 
         String[][] cards = {
                 {"💬", "پیغامونه"},
