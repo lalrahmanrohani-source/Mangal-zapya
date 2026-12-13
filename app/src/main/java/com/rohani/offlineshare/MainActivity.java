@@ -12,7 +12,6 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
-import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -36,10 +35,9 @@ public class MainActivity extends Activity implements Net.Listener {
 
     private static final int REQ_SCAN = 200;
 
-    private TextView statusView, progressView;
+    private TextView statusView, progressView, qrHint;
     private ImageView qrView;
     private Ringtone ring;
-    private Bitmap qrBitmap;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -68,39 +66,48 @@ public class MainActivity extends Activity implements Net.Listener {
         statusView.setGravity(Gravity.CENTER);
         box.addView(statusView);
 
-        // QR کوډ — تل ښکاري
+        // ----- دو لویې تڼۍ: هاتسپاټ او وای فای -----
+        LinearLayout big = new LinearLayout(this);
+        big.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams bigP = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(84));
+        bigP.topMargin = dp(10);
+        box.addView(big, bigP);
+
+        big.addView(bigBtn("📡", "هاتسپاټ", 0xFFEF6C00, v -> {
+            openHotspot();
+        }));
+        big.addView(bigBtn("📶", "وای فای سکن", 0xFF1565C0, v -> {
+            scanQr();
+        }));
+
+        // ----- QR کوډ -----
         qrView = new ImageView(this);
         qrView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         qrView.setBackground(round(0xFFEEEEEE, 12));
         qrView.setPadding(dp(8), dp(8), dp(8), dp(8));
-        LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(dp(180), dp(180));
+        LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(dp(190), dp(190));
         qp.gravity = Gravity.CENTER_HORIZONTAL;
-        qp.topMargin = dp(10);
+        qp.topMargin = dp(12);
         box.addView(qrView, qp);
 
-        TextView hint = text("دا کوډ تل ستاسو لپاره دی — نور کسان یې سکن کړي او ستاسو سره ګروپ کې دخلیږي",
-                13, 0xFF666666, false);
-        hint.setGravity(Gravity.CENTER);
-        hint.setPadding(dp(4), dp(8), dp(4), 0);
-        box.addView(hint);
+        qrHint = text("", 13, 0xFF666666, false);
+        qrHint.setGravity(Gravity.CENTER);
+        qrHint.setPadding(dp(4), dp(8), dp(4), 0);
+        box.addView(qrHint);
 
+        // ----- کوچنۍ تڼۍ -----
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.addView(wide("📷 QR سکن کړه", v -> scanQr()));
-        btns.addView(wide("📋 لیست", v ->
-                startActivity(new Intent(this, TransfersActivity.class))));
-        box.addView(btns);
-
-        LinearLayout btns2 = new LinearLayout(this);
-        btns2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        b2.topMargin = dp(4);
-        box.addView(btns2, b2);
+        bp.topMargin = dp(8);
+        box.addView(btns, bp);
 
-        btns2.addView(wide("🚀 ګروپ جوړ کړه", v -> openHotspot()));
-        btns2.addView(wide("🔌 پرې کړه", v -> {
+        btns.addView(wide("📋 لیست", v ->
+                startActivity(new Intent(this, TransfersActivity.class))));
+        btns.addView(wide("🔌 پرې کړه", v -> {
             Net.get().disconnect();
             toast("اتصال بند شو");
         }));
@@ -171,11 +178,36 @@ public class MainActivity extends Activity implements Net.Listener {
         progressView.setText(Net.get().lastProgress);
     }
 
+    // لویه تڼۍ: انځور + متن
+    private View bigBtn(String icon, String label, int color, View.OnClickListener l) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setGravity(Gravity.CENTER);
+        c.setBackground(round(color, 16));
+        c.setElevation(dp(3));
+        c.setClickable(true);
+        c.setFocusable(true);
+        c.setOnClickListener(l);
+
+        TextView i = text(icon, 26, Color.WHITE, false);
+        i.setGravity(Gravity.CENTER);
+        TextView t = text(label, 15, Color.WHITE, true);
+        t.setGravity(Gravity.CENTER);
+        c.addView(i);
+        c.addView(t);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+        lp.setMargins(dp(5), 0, dp(5), 0);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
     // ---------- hotspot ----------
     private void openHotspot() {
         try {
             startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
-            toast("دلته «Hotspot / تېره‌لار» روشن کړئ");
+            toast("دلته «Hotspot» روشن کړئ، بیا بېرته اپ ته راشئ");
         } catch (Exception e) {
             try {
                 startActivity(new Intent(Settings.ACTION_SETTINGS));
@@ -196,6 +228,7 @@ public class MainActivity extends Activity implements Net.Listener {
             perms.add(Manifest.permission.NEARBY_WIFI_DEVICES);
             perms.add(Manifest.permission.POST_NOTIFICATIONS);
         }
+        perms.add(Manifest.permission.CAMERA);
         List<String> need = new ArrayList<>();
         for (String p : perms) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
@@ -210,14 +243,18 @@ public class MainActivity extends Activity implements Net.Listener {
         super.onResume();
         new Thread(() -> {
             final String ip = Net.localIp();
-            final Bitmap qr = makeQr("MZ1:" + ip);
+            final boolean ok = !ip.equals("پیدا نه شو");
+            final Bitmap qr = ok ? makeQr("MZ1:" + ip) : null;
             runOnUiThread(() -> {
                 if (qr != null) {
-                    qrBitmap = qr;
                     qrView.setImageBitmap(qr);
                     qrView.setVisibility(View.VISIBLE);
+                    qrHint.setText("بل کس دا کوډ «وای فای سکن» کېکاږي او سکن یې کړي → اتومات وصلېږي");
+                    qrHint.setTextColor(0xFF666666);
                 } else {
                     qrView.setVisibility(View.GONE);
+                    qrHint.setText("⚠️ هاټسپاټ یا وای فای نه دی روشن — «📡 هاتسپاټ» کېکاږئ او روشن یې کړئ");
+                    qrHint.setTextColor(0xFFC62828);
                 }
             });
         }).start();
@@ -332,6 +369,7 @@ public class MainActivity extends Activity implements Net.Listener {
                 if (c != null) {
                     if (c.startsWith("MZ1:")) c = c.substring(4);
                     if (c.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+                        toast("کوډ لوستل شو — وصل کېږي...");
                         Net.get().connect(c);
                     } else {
                         toast("دا د Mangal Zapya کوډ نه دی");
