@@ -12,8 +12,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -34,9 +36,10 @@ public class MainActivity extends Activity implements Net.Listener {
 
     private static final int REQ_SCAN = 200;
 
-    private TextView statusView, ipView, progressView;
+    private TextView statusView, progressView;
     private ImageView qrView;
     private Ringtone ring;
+    private Bitmap qrBitmap;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -55,26 +58,27 @@ public class MainActivity extends Activity implements Net.Listener {
         title.setPadding(0, dp(6), 0, dp(12));
         root.addView(title);
 
+        // ----- connection box -----
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(14), dp(12), dp(14), dp(12));
         box.setBackground(round(Color.WHITE, 16));
 
-        ipView = text("ستاسو IP: ...", 15, 0xFF333333, false);
         statusView = text("", 16, 0xFFC62828, true);
-        box.addView(ipView);
+        statusView.setGravity(Gravity.CENTER);
         box.addView(statusView);
 
+        // QR کوډ — تل ښکاري
         qrView = new ImageView(this);
         qrView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         qrView.setBackground(round(0xFFEEEEEE, 12));
         qrView.setPadding(dp(8), dp(8), dp(8), dp(8));
-        LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(dp(190), dp(190));
+        LinearLayout.LayoutParams qp = new LinearLayout.LayoutParams(dp(180), dp(180));
         qp.gravity = Gravity.CENTER_HORIZONTAL;
         qp.topMargin = dp(10);
         box.addView(qrView, qp);
 
-        TextView hint = text("بل موبایل دا کوډ سکن کړي، یا تاسې د بل کوډ «QR سکن کړه» کېکاږئ",
+        TextView hint = text("دا کوډ تل ستاسو لپاره دی — نور کسان یې سکن کړي او ستاسو سره ګروپ کې دخلیږي",
                 13, 0xFF666666, false);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(dp(4), dp(8), dp(4), 0);
@@ -82,37 +86,45 @@ public class MainActivity extends Activity implements Net.Listener {
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
-        Button scan = new Button(this);
-        scan.setText("📷 QR سکن کړه");
-        Button disconnect = new Button(this);
-        disconnect.setText("پرې کړه");
-        btns.addView(scan, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        btns.addView(disconnect, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        btns.addView(wide("📷 QR سکن کړه", v -> scanQr()));
+        btns.addView(wide("📋 لیست", v ->
+                startActivity(new Intent(this, TransfersActivity.class))));
         box.addView(btns);
 
+        LinearLayout btns2 = new LinearLayout(this);
+        btns2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        b2.topMargin = dp(4);
+        box.addView(btns2, b2);
+
+        btns2.addView(wide("🚀 ګروپ جوړ کړه", v -> openHotspot()));
+        btns2.addView(wide("🔌 پرې کړه", v -> {
+            Net.get().disconnect();
+            toast("اتصال بند شو");
+        }));
+
         progressView = text("", 15, 0xFF37474F, true);
+        progressView.setGravity(Gravity.CENTER);
         progressView.setPadding(0, dp(6), 0, 0);
         box.addView(progressView);
 
         Button cancelTr = new Button(this);
-        cancelTr.setText("⏹ لغوه کړه");
+        cancelTr.setText("⏹ انتقال لغوه کړه");
         LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         cp.topMargin = dp(6);
         box.addView(cancelTr, cp);
-
-        root.addView(box);
-
-        scan.setOnClickListener(v -> scanQr());
-        disconnect.setOnClickListener(v -> Net.get().disconnect());
         cancelTr.setOnClickListener(v -> {
             Net.get().cancelTransfer();
             toast("لغوه غوښتل شو");
         });
 
+        root.addView(box);
+
+        // ----- cards -----
         String[][] cards = {
                 {"💬", "پیغامونه"},
                 {"🖼", "عکسونه"},
@@ -159,6 +171,19 @@ public class MainActivity extends Activity implements Net.Listener {
         progressView.setText(Net.get().lastProgress);
     }
 
+    // ---------- hotspot ----------
+    private void openHotspot() {
+        try {
+            startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
+            toast("دلته «Hotspot / تېره‌لار» روشن کړئ");
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (Exception ignored) { }
+        }
+    }
+
+    // ---------- permissions ----------
     private void requestStartupPermissions() {
         List<String> perms = new ArrayList<>();
         if (Build.VERSION.SDK_INT < 29) {
@@ -185,10 +210,10 @@ public class MainActivity extends Activity implements Net.Listener {
         super.onResume();
         new Thread(() -> {
             final String ip = Net.localIp();
-            final Bitmap qr = ip.equals("پیدا نه شو") ? null : makeQr("MZ1:" + ip);
+            final Bitmap qr = makeQr("MZ1:" + ip);
             runOnUiThread(() -> {
-                ipView.setText("ستاسو IP: " + ip);
                 if (qr != null) {
+                    qrBitmap = qr;
                     qrView.setImageBitmap(qr);
                     qrView.setVisibility(View.VISIBLE);
                 } else {
@@ -229,6 +254,18 @@ public class MainActivity extends Activity implements Net.Listener {
         }
     }
 
+    private Button wide(String label, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(2), 0, dp(2), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    // ---------- cards ----------
     private void onCard(int id) {
         switch (id) {
             case 0:
@@ -317,11 +354,11 @@ public class MainActivity extends Activity implements Net.Listener {
     private void about() {
         new AlertDialog.Builder(this)
                 .setTitle("د اپ په اړه")
-                .setMessage("Mangal Zapya\nنسخه: 1.1\n\n"
+                .setMessage("Mangal Zapya\nنسخه: 1.2\n\n"
                         + "جوړوونکی: لعل الرحمن روحانی\n\n"
                         + "دا اپ پرته له انټرنېټ څخه د لوکل وای‌فای له لارې "
-                        + "پیغامونه، عکسونه، فایلونه، اپلیکیشنونه، فلمونه، سندرې لېږي "
-                        + "او غږیز او ویډیو کالونه کوي.")
+                        + "پیغامونه، عکسونه، فایلونه، اپلیکیشنونه، فلمونه، سندرې لېږي، "
+                        + "غږیز او ویډیو کالونه کوي او له څو موبایلونو سره یو وخت وصلېدای شي.")
                 .setPositiveButton("سمه ده", null)
                 .show();
     }
@@ -371,10 +408,12 @@ public class MainActivity extends Activity implements Net.Listener {
         }
     }
 
+    // ----- Net.Listener -----
     @Override
     public void onStatus(boolean connected, String peer) {
-        if (connected) {
-            statusView.setText("وصل دی: " + peer);
+        int n = Net.get().peerCount();
+        if (connected && n > 0) {
+            statusView.setText("وصل دی (" + n + " کس): " + peer);
             statusView.setTextColor(0xFF2E7D32);
         } else {
             statusView.setText("وصل نه دی");
@@ -392,6 +431,7 @@ public class MainActivity extends Activity implements Net.Listener {
         progressView.setText(text);
     }
 
+    // ----- UI helpers -----
     private View card(String icon, String label, int color) {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
