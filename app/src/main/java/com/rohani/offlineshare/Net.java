@@ -36,13 +36,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class Net {
 
@@ -51,6 +53,7 @@ public class Net {
     private static final int T_FILE = 2;
     private static final int T_CALL = 3;
     private static final int T_PING = 4;
+    private static final int T_CTRL = 5;
 
     private static final int CHUNK = 524288;
     private static final int SOCK_BUF = 2097152;
@@ -68,80 +71,169 @@ public class Net {
         Msg(String t, boolean m) { text = t; mine = m; }
     }
 
-    private static final class Chunk {
-        final byte[] data;
-        int len;
-        Chunk(byte[] d) { data = d; }
+    // ---------- transfer model ----------
+    public static final int DIR_SEND = 1;
+    public static final int DIR_RECV = 2;
+
+    public static final int ST_QUEUED = 0;
+    public static final int ST_RUN = 1;
+    public static final int ST_PAUSE = 2;
+    public static final int ST_DONE = 3;
+    public static final int ST_FAIL = 4;
+    public static final int ST_CANCEL = 5;
+
+    public static class Transfer {
+        public final long id;
+        public final int dir;
+        public final String name;
+        public final long size;
+        public final String peer;
+        public volatile long done = 0;
+        public volatile int state = ST_QUEUED;
+        public volatile boolean pauseReq = false;
+        public volatile boolean cancelReq = false;
+
+        Transfer(long id, int dir, String name, long size, String peer) {
+            this.id = id;
+            this.dir = dir;
+            this.name = name;
+            this.size = size;
+            this.peer = peer;
+        }
+
+        public int percent() {
+            if (size <= 0) return 0;
+            int p = (int) (done * 100 / size);
+            return Math.min(p, 100);
+        }
+
+        public boolean active() {
+            return state == ST_QUEUED || state == ST_RUN || state == ST_PAUSE;
+        }
+    }
+
+    private static final class Peer {
+        final String ip;
+        Socket sock;
+        DataInputStream in;
+        DataOutputStream out;
+        final ExecutorService sendExec = Executors.newSingleThreadExecutor();
+
+        Peer(String ip) { this.ip = ip; }
     }
 
     private static final Net INSTANCE = new Net();
     public static Net get() { return INSTANCE; }
 
     public final List<Msg> history = new ArrayList<>();
+    public final List<Transfer> transfers = new CopyOnWriteArrayList<>();
     public volatile boolean chatOpen = false;
     public volatile String lastProgress = "";
 
     public volatile boolean wantConnected = false;
-
-    private volatile boolean cancelRequested = false;
     public volatile boolean transferring = false;
     public volatile boolean transferSending = false;
     public volatile String transferName = "";
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final ArrayBlockingQueue<byte[]> pool = new ArrayBlockingQueue<>(4);
+    private final Map<String, Peer> peers = new ConcurrentHashMap<>();
+    private final AtomicLong ids = new AtomicLong(1);
 
     private Context app;
     private boolean started = false;
-    private Socket socket;
-    private volatile DataOutputStream out;
-    private volatile boolean connected = false;
     private volatile String peer = "";
     private volatile String lastPeer = "";
-    private volatile long lastAlive = 0;
     private volatile boolean reconnecting = false;
 
     public void addListener(Listener l) { listeners.add(l); }
     public void removeListener(Listener l) { listeners.remove(l); }
-    public boolean isConnected() { return connected; }
+    public boolean isConnected() { return !peers.isEmpty(); }
+    public int peerCount() { return peers.size(); }
     public String getPeer() { return peer; }
 
-    // ---------- cancel ----------
-    public void cancelTransfer() {
-        if (!transferring) return;
-        cancelRequested = true;
-        if (!transferSending) {
-            sender.execute(() -> {
-                DataOutputStream o = out;
-                if (o == null) return;
-                try {
-                    o.writeByte(T_CALL);
-                    o.writeUTF("CANCELX");
-                    o.flush();
-                } catch (IOException ignored) { }
-            });
+    public int overallPercent() {
+        long sz = 0, dn = 0;
+        for (Transfer t : transfers) {
+            if (t.active()) {
+                sz += t.size;
+                dn += t.done;
+            }
+        }
+        if (sz <= 0) return 0;
+        return (int) Math.min(dn * 100 / sz, 100);
+    }
+
+    // ---------- user controls ----------
+    public void cancelTransfer(long id) {
+        for (Transfer t : transfers) {
+            if (t.id != id || !t.active()) continue;
+            t.cancelReq = true;
+            if (t.dir == DIR_RECV) sendCtrl(t.peer, "CANCEL", t.id);
         }
     }
 
-    private byte[] takeBuf() {
-        byte[] b = pool.poll();
-        return b != null ? b : new byte[CHUNK];
-    }
-
-    private void retBuf(byte[] b) {
-        if (b != null && b.length == CHUNK) pool.offer(b);
-    }
-
-    private boolean putChunk(ArrayBlockingQueue<Chunk> q, Chunk c, AtomicBoolean alive) {
-        try {
-            while (alive.get()) {
-                if (q.offer(c, 200, TimeUnit.MILLISECONDS)) return true;
+    public void pauseTransfer(long id) {
+        for (Transfer t : transfers) {
+            if (t.id != id || !t.active()) continue;
+            if (t.state == ST_PAUSE) continue;
+            if (t.dir == DIR_SEND) {
+                t.pauseReq = true;
+            } else {
+                sendCtrl(t.peer, "PAUSE", t.id);
             }
-        } catch (InterruptedException ignored) { }
-        return false;
+            t.state = ST_PAUSE;
+            fireProgress();
+        }
+    }
+
+    public void resumeTransfer(long id) {
+        for (Transfer t : transfers) {
+            if (t.id != id || t.state != ST_PAUSE) continue;
+            if (t.dir == DIR_SEND) {
+                t.pauseReq = false;
+            } else {
+                sendCtrl(t.peer, "RESUME", t.id);
+            }
+            t.state = ST_RUN;
+            fireProgress();
+        }
+    }
+
+    public void cancelTransfer() {
+        for (Transfer t : transfers) {
+            if (t.active()) cancelTransfer(t.id);
+        }
+    }
+
+    private void sendCtrl(String ip, String cmd, long id) {
+        Peer p = peers.get(ip);
+        if (p == null || p.out == null) return;
+        p.sendExec.execute(() -> {
+            try {
+                p.out.writeByte(T_CTRL);
+                p.out.writeUTF(cmd);
+                p.out.writeLong(id);
+                p.out.flush();
+            } catch (IOException ignored) { }
+        });
+    }
+
+    private void applyCtrl(String cmd, long id) {
+        for (Transfer t : transfers) {
+            if (t.id != id) continue;
+            if (cmd.equals("PAUSE") && t.dir == DIR_SEND && t.state == ST_RUN) {
+                t.pauseReq = true;
+                t.state = ST_PAUSE;
+            } else if (cmd.equals("RESUME") && t.dir == DIR_SEND && t.state == ST_PAUSE) {
+                t.pauseReq = false;
+                t.state = ST_RUN;
+            } else if (cmd.equals("CANCEL") && t.active()) {
+                t.cancelReq = true;
+            }
+        }
+        fireProgress();
     }
 
     // ---------- server ----------
@@ -157,25 +249,28 @@ public class Net {
                 ss.bind(new InetSocketAddress(PORT));
                 while (true) {
                     Socket s = ss.accept();
-                    try { attach(s); } catch (IOException e) { closeQuietly(s); }
+                    try { addPeer(s); } catch (IOException e) { closeQuietly(s); }
                 }
             } catch (IOException e) {
                 progress("سرور پیل نه شو: " + e.getMessage());
             }
         }).start();
 
-        pinger.scheduleAtFixedRate(() -> sender.execute(() -> {
-            DataOutputStream o = out;
-            if (o != null && connected && wantConnected) {
-                try {
-                    o.writeByte(T_PING);
-                    o.flush();
-                } catch (IOException ignored) { }
+        pinger.scheduleAtFixedRate(() -> {
+            for (Peer p : peers.values()) {
+                p.sendExec.execute(() -> {
+                    try {
+                        if (p.out != null) {
+                            p.out.writeByte(T_PING);
+                            p.out.flush();
+                        }
+                    } catch (IOException ignored) { }
+                });
             }
-        }), 5, 5, TimeUnit.SECONDS);
+        }, 5, 5, TimeUnit.SECONDS);
     }
 
-    // ---------- client ----------
+    // ---------- connect ----------
     public void connect(final String ip) {
         wantConnected = true;
         lastPeer = ip;
@@ -194,7 +289,7 @@ public class Net {
         Socket s = new Socket();
         try {
             s.connect(new InetSocketAddress(ip, PORT), 3000);
-            attach(s);
+            addPeer(s);
             return true;
         } catch (Exception e) {
             closeQuietly(s);
@@ -206,7 +301,7 @@ public class Net {
         if (reconnecting) return;
         reconnecting = true;
         new Thread(() -> {
-            while (wantConnected && !connected && !lastPeer.isEmpty()) {
+            while (wantConnected && peers.isEmpty() && !lastPeer.isEmpty()) {
                 if (tryConnect(lastPeer)) {
                     progress("✅ بیا وصل شو");
                     break;
@@ -219,42 +314,61 @@ public class Net {
 
     public void disconnect() {
         wantConnected = false;
-        new Thread(() -> {
-            synchronized (Net.this) { closeQuietly(socket); }
-            if (app != null) KeepService.stop(app);
-            status(false, "");
-        }).start();
+        for (Peer p : new ArrayList<>(peers.values())) {
+            removePeer(p);
+        }
+        if (app != null) KeepService.stop(app);
+        peer = "";
+        status(false, "");
     }
 
-    private synchronized void attach(final Socket s) throws IOException {
+    private void addPeer(Socket s) throws IOException {
         s.setTcpNoDelay(true);
         s.setKeepAlive(true);
         s.setSoTimeout(15000);
         try { s.setSendBufferSize(SOCK_BUF); } catch (Exception ignored) { }
         try { s.setReceiveBufferSize(SOCK_BUF); } catch (Exception ignored) { }
         try { s.setPerformancePreferences(0, 1, 2); } catch (Exception ignored) { }
-        DataOutputStream o = new DataOutputStream(
-                new BufferedOutputStream(s.getOutputStream(), CHUNK));
-        final DataInputStream in = new DataInputStream(
-                new BufferedInputStream(s.getInputStream(), CHUNK));
-        Socket old = socket;
-        socket = s;
-        out = o;
-        closeQuietly(old);
-        lastPeer = s.getInetAddress().getHostAddress();
+
+        final String ip = s.getInetAddress().getHostAddress();
+        Peer old = peers.get(ip);
+        if (old != null) removePeer(old);
+
+        final Peer p = new Peer(ip);
+        p.sock = s;
+        p.out = new DataOutputStream(new BufferedOutputStream(s.getOutputStream(), CHUNK));
+        p.in = new DataInputStream(new BufferedInputStream(s.getInputStream(), CHUNK));
+        peers.put(ip, p);
+        lastPeer = ip;
         wantConnected = true;
-        lastAlive = System.currentTimeMillis();
+        peer = ip;
         if (app != null) KeepService.start(app);
-        status(true, lastPeer);
-        new Thread(() -> readLoop(s, in)).start();
+        status(true, ip);
+        new Thread(() -> readLoop(p)).start();
     }
 
-    private void readLoop(Socket s, DataInputStream in) {
+    private void removePeer(Peer p) {
+        peers.remove(p.ip, p);
+        closeQuietly(p.sock);
+        try { p.sendExec.shutdownNow(); } catch (Exception ignored) { }
+        if (peers.isEmpty()) {
+            status(false, "");
+            if (wantConnected && !p.ip.isEmpty()) {
+                lastPeer = p.ip;
+                autoReconnect();
+            } else if (app != null) {
+                KeepService.stop(app);
+            }
+        }
+    }
+
+    private void readLoop(Peer p) {
         try {
+            long lastAlive = System.currentTimeMillis();
             while (true) {
                 int type;
                 try {
-                    type = in.readUnsignedByte();
+                    type = p.in.readUnsignedByte();
                 } catch (SocketTimeoutException ste) {
                     if (System.currentTimeMillis() - lastAlive > 20000) {
                         throw new IOException("dead");
@@ -263,24 +377,21 @@ public class Net {
                 }
                 lastAlive = System.currentTimeMillis();
                 if (type == T_TEXT) {
-                    int n = in.readInt();
+                    int n = p.in.readInt();
                     if (n < 0 || n > 1000000) throw new IOException("bad length");
                     byte[] b = new byte[n];
-                    in.readFully(b);
+                    p.in.readFully(b);
                     message(new String(b, StandardCharsets.UTF_8), false);
                 } else if (type == T_FILE) {
-                    receiveFile(in);
+                    receiveFile(p, p.in);
                 } else if (type == T_CALL) {
-                    final String cmd = in.readUTF();
-                    if (cmd.equals("CANCELX")) {
-                        if (transferring && transferSending) {
-                            cancelRequested = true;
-                        }
-                        continue;
-                    }
+                    final String cmd = p.in.readUTF();
+                    if (cmd.startsWith("RING:")) peer = p.ip;
                     ui.post(() -> {
                         for (Listener l : listeners) l.onCall(cmd);
                     });
+                } else if (type == T_CTRL) {
+                    applyCtrl(p.in.readUTF(), p.in.readLong());
                 } else if (type == T_PING) {
                     // keepalive
                 } else {
@@ -289,231 +400,170 @@ public class Net {
             }
         } catch (Exception ignored) {
         } finally {
-            closeQuietly(s);
-            synchronized (this) {
-                if (socket == s) {
-                    socket = null;
-                    out = null;
-                    status(false, "");
-                    if (wantConnected && !lastPeer.isEmpty()) {
-                        autoReconnect();
-                    } else if (app != null) {
-                        KeepService.stop(app);
-                    }
-                }
-            }
+            removePeer(p);
         }
     }
 
-    // ---------- send text ----------
+    // ---------- send text / call (to all peers) ----------
     public void sendText(final String text) {
-        sender.execute(() -> {
-            DataOutputStream o = out;
-            if (o == null) { progress("وصل نه یاست"); return; }
-            try {
-                byte[] b = text.getBytes(StandardCharsets.UTF_8);
-                o.writeByte(T_TEXT);
-                o.writeInt(b.length);
-                o.write(b);
-                o.flush();
-                message(text, true);
-            } catch (IOException e) {
-                progress("پیغام ونه لېږل شو");
-            }
-        });
-    }
-
-    // ---------- call signaling ----------
-    public void sendCall(final String cmd) {
-        sender.execute(() -> {
-            DataOutputStream o = out;
-            if (o == null) return;
-            try {
-                o.writeByte(T_CALL);
-                o.writeUTF(cmd);
-                o.flush();
-            } catch (IOException ignored) { }
-        });
-    }
-
-    // ---------- send file from Uri ----------
-    public void sendFile(final Uri uri) {
-        sender.execute(() -> {
-            DataOutputStream o = out;
-            if (o == null) { progress("وصل نه یاست"); return; }
-
-            String name = "file";
-            long size = -1;
-            try {
-                Cursor c = app.getContentResolver().query(uri, null, null, null, null);
-                if (c != null) {
-                    try {
-                        if (c.moveToFirst()) {
-                            int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                            int si = c.getColumnIndex(OpenableColumns.SIZE);
-                            if (ni >= 0 && c.getString(ni) != null) name = c.getString(ni);
-                            if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
-                        }
-                    } finally {
-                        c.close();
-                    }
-                }
-            } catch (Exception ignored) {
-            }
-
-            InputStream is = null;
-            try {
-                InputStream raw = app.getContentResolver().openInputStream(uri);
-                if (raw == null) throw new IOException("open failed");
-                is = new BufferedInputStream(raw, CHUNK);
-                int st = streamFile(o, is, name, size);
-                if (st == 1) {
-                    progress("✅ ولېږل شو: " + name);
-                    message("📤 " + name, true);
-                } else if (st == 2) {
-                    progress("⏹ لغو شو: " + name);
-                } else {
-                    progress("❌ ونه لېږل شو: " + name);
-                }
-            } catch (Exception e) {
-                progress("❌ ونه لېږل شو: " + name);
-            } finally {
-                if (is != null) {
-                    try { is.close(); } catch (IOException ignored) { }
-                }
-            }
-        });
-    }
-
-    // ---------- send file from path (for APK) ----------
-    public void sendPath(final String path, final String name) {
-        sender.execute(() -> {
-            DataOutputStream o = out;
-            if (o == null) { progress("وصل نه یاست"); return; }
-            File f = new File(path);
-            long size = f.length();
-            InputStream is = null;
-            try {
-                is = new BufferedInputStream(new FileInputStream(f), CHUNK);
-                int st = streamFile(o, is, name, size);
-                if (st == 1) {
-                    progress("✅ ولېږل شو: " + name);
-                    message("📤 " + name, true);
-                } else if (st == 2) {
-                    progress("⏹ لغو شو: " + name);
-                } else {
-                    progress("❌ ونه لېږل شو: " + name);
-                }
-            } catch (Exception e) {
-                progress("❌ ونه لېږل شو: " + name);
-            } finally {
-                if (is != null) {
-                    try { is.close(); } catch (IOException ignored) { }
-                }
-            }
-        });
-    }
-
-    // ---------- stream sender: 1=ok, 0=fail, 2=cancel ----------
-    private int streamFile(final DataOutputStream o, final InputStream is,
-                           final String name, final long size) {
-        cancelRequested = false;
-        transferring = true;
-        transferSending = true;
-        transferName = name;
-        boolean header = false;
-        Thread reader = null;
-        final AtomicBoolean alive = new AtomicBoolean(true);
-        try {
-            o.writeByte(T_FILE);
-            o.writeUTF(name);
-            o.writeLong(size);
-            header = true;
-
-            final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
-            reader = new Thread(() -> {
+        if (peers.isEmpty()) { progress("وصل نه یاست"); return; }
+        for (Peer p : peers.values()) {
+            p.sendExec.execute(() -> {
                 try {
-                    while (true) {
-                        Chunk c = new Chunk(takeBuf());
-                        int total = 0, n;
-                        while (total < CHUNK
-                                && (n = is.read(c.data, total, CHUNK - total)) != -1) {
-                            if (n > 0) total += n;
-                        }
-                        if (total == 0) {
-                            c.len = -1;
-                            putChunk(q, c, alive);
-                            return;
-                        }
-                        c.len = total;
-                        if (!putChunk(q, c, alive)) return;
-                        if (total < CHUNK) {
-                            Chunk end = new Chunk(new byte[0]);
-                            end.len = -1;
-                            putChunk(q, end, alive);
-                            return;
-                        }
-                    }
-                } catch (Exception e) {
-                    Chunk err = new Chunk(new byte[0]);
-                    err.len = -2;
-                    putChunk(q, err, alive);
-                }
+                    byte[] b = text.getBytes(StandardCharsets.UTF_8);
+                    p.out.writeByte(T_TEXT);
+                    p.out.writeInt(b.length);
+                    p.out(b);
+                    p.out.flush();
+                } catch (IOException ignored) { }
             });
-            reader.start();
+        }
+        message(text, true);
+    }
 
-            long done = 0, last = 0;
+    public void sendCall(final String cmd) {
+        for (Peer p : peers.values()) {
+            p.sendExec.execute(() -> {
+                try {
+                    p.out.writeByte(T_CALL);
+                    p.out.writeUTF(cmd);
+                    p.out.flush();
+                } catch (IOException ignored) { }
+            });
+        }
+    }
+
+    // ---------- send file to all peers ----------
+    public void sendFile(final Uri uri) {
+        if (peers.isEmpty()) { progress("وصل نه یاست"); return; }
+
+        String name = "file";
+        long size = -1;
+        try {
+            Cursor c = app.getContentResolver().query(uri, null, null, null, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) {
+                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int si = c.getColumnIndex(OpenableColumns.SIZE);
+                        if (ni >= 0 && c.getString(ni) != null) name = c.getString(ni);
+                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                    }
+                } finally {
+                    c.close();
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        final String nm = name;
+        final long sz = size;
+        for (Peer p : peers.values()) {
+            p.sendExec.execute(() -> sendOne(p, nm, sz, () ->
+                    app.getContentResolver().openInputStream(uri)));
+        }
+    }
+
+    public void sendPath(final String path, final String name) {
+        if (peers.isEmpty()) { progress("وصل نه یاست"); return; }
+        File f = new File(path);
+        final long sz = f.length();
+        final String nm = name;
+        for (Peer p : peers.values()) {
+            p.sendExec.execute(() -> sendOne(p, nm, sz, () ->
+                    new BufferedInputStream(new FileInputStream(path), CHUNK)));
+        }
+    }
+
+    private interface Opener {
+        InputStream open() throws IOException;
+    }
+
+    private void sendOne(Peer p, String name, long size, Opener opener) {
+        Transfer t = new Transfer(ids.getAndIncrement(), DIR_SEND, name, size, p.ip);
+        transfers.add(t);
+        if (t.cancelReq || !peers.containsKey(p.ip)) {
+            t.state = ST_CANCEL;
+            fireProgress();
+            return;
+        }
+        t.state = ST_RUN;
+        fireProgress();
+
+        InputStream is = null;
+        try {
+            is = opener.open();
+            if (is == null) throw new IOException("open failed");
+
+            p.out.writeByte(T_FILE);
+            p.out.writeLong(t.id);
+            p.out.writeUTF(name);
+            p.out.writeLong(size);
+            p.out.flush();
+
+            byte[] buf = new byte[CHUNK];
+            long last = 0;
+            int n;
             while (true) {
-                if (cancelRequested) {
-                    try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
-                    return 2;
+                if (t.cancelReq) {
+                    p.out.writeInt(-1);
+                    p.out.flush();
+                    t.state = ST_CANCEL;
+                    progress("⏹ لغو شو: " + name);
+                    return;
                 }
-                Chunk c = q.take();
-                int n = c.len;
-                if (n == -1) {
-                    retBuf(c.data);
-                    o.writeInt(0);
-                    o.flush();
-                    return 1;
+                if (t.pauseReq) {
+                    t.state = ST_PAUSE;
+                    fireProgress();
+                    try { Thread.sleep(200); } catch (InterruptedException ignored) { }
+                    continue;
                 }
-                if (n == -2) {
-                    retBuf(c.data);
-                    o.writeInt(-1);
-                    o.flush();
-                    return 0;
-                }
-                o.writeInt(n);
-                o.write(c.data, 0, n);
-                retBuf(c.data);
-                done += n;
+                if (t.state == ST_PAUSE) t.state = ST_RUN;
+                n = is.read(buf);
+                if (n == -1) break;
+                if (n == 0) continue;
+                p.out.writeInt(n);
+                p.out.write(buf, 0, n);
+                t.done += n;
                 long now = System.currentTimeMillis();
                 if (now - last > 300) {
                     last = now;
-                    progress("⬆ " + name + "  " + pct(done, size));
+                    progress("⬆ " + name + " → " + p.ip + "  " + t.percent() + "%");
                 }
             }
+            p.out.writeInt(0);
+            p.out.flush();
+            t.done = Math.max(t.done, size > 0 ? size : t.done);
+            t.state = ST_DONE;
+            progress("✅ ولېږل شو: " + name);
+            message("📤 " + name, true);
         } catch (Exception e) {
-            if (header) {
-                try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
+            try { p.out.writeInt(-1); p.out.flush(); } catch (IOException ignored) { }
+            if (t.cancelReq) {
+                t.state = ST_CANCEL;
+                progress("⏹ لغو شو: " + name);
+            } else {
+                t.state = ST_FAIL;
+                progress("❌ ونه لېږل شو: " + name);
             }
-            return cancelRequested ? 2 : 0;
         } finally {
-            alive.set(false);
-            if (reader != null) reader.interrupt();
-            transferring = false;
-            transferName = "";
+            if (is != null) {
+                try { is.close(); } catch (IOException ignored) { }
+            }
+            fireProgress();
         }
     }
 
-    // ---------- receive file -> Download folder ----------
-    private void receiveFile(DataInputStream in) throws IOException {
+    // ---------- receive ----------
+    private void receiveFile(Peer p, DataInputStream in) throws IOException {
+        long id = in.readLong();
         String name = in.readUTF().replaceAll("[\\\\/:*?\"<>|]", "_");
         long size = in.readLong();
 
-        cancelRequested = false;
-        transferring = true;
-        transferSending = false;
-        transferName = name;
+        Transfer t = new Transfer(id, DIR_RECV, name, size, p.ip);
+        t.state = ST_RUN;
+        transfers.add(t);
+        fireProgress();
 
         ContentResolver cr = app.getContentResolver();
         Uri uri = null;
@@ -549,75 +599,41 @@ public class Net {
 
         final OutputStream fos = os;
         final AtomicBoolean diskOk = new AtomicBoolean(os != null);
-        final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
-
-        Thread writer = new Thread(() -> {
-            try {
-                while (true) {
-                    Chunk c = q.take();
-                    int n = c.len;
-                    if (n <= 0) {
-                        retBuf(c.data);
-                        return;
-                    }
-                    if (diskOk.get() && fos != null) {
-                        try {
-                            fos.write(c.data, 0, n);
-                        } catch (IOException e) {
-                            diskOk.set(false);
-                        }
-                    }
-                    retBuf(c.data);
-                }
-            } catch (InterruptedException ignored) { }
-        });
-        writer.start();
 
         boolean end = false;
-        boolean cancelShown = false;
-        long done = 0, last = 0;
+        boolean canceled = false;
+        long last = 0;
         try {
+            byte[] buf = new byte[CHUNK];
             while (true) {
                 int n = in.readInt();
                 if (n == 0) { end = true; break; }
-                if (n == -1) break;
+                if (n == -1) { canceled = true; break; }
                 if (n < 0 || n > CHUNK) throw new IOException("bad chunk");
-                Chunk c = new Chunk(takeBuf());
-                in.readFully(c.data, 0, n);
-                if (cancelRequested) {
-                    if (!cancelShown) {
-                        cancelShown = true;
-                        progress("⏹ لغو کېږي...");
-                    }
+                in.readFully(buf, 0, n);
+                t.done += n;
+                if (t.cancelReq && !canceled) {
+                    canceled = true;
                     diskOk.set(false);
-                    retBuf(c.data);
-                    done += n;
-                    continue;
                 }
-                c.len = n;
-                try {
-                    q.put(c);
-                } catch (InterruptedException e) {
-                    throw new IOException(e);
+                if (!canceled && diskOk.get() && fos != null) {
+                    try {
+                        fos.write(buf, 0, n);
+                    } catch (IOException e) {
+                        diskOk.set(false);
+                    }
                 }
-                done += n;
                 long now = System.currentTimeMillis();
                 if (now - last > 300) {
                     last = now;
-                    progress("⬇ " + name + "  " + pct(done, size));
+                    progress("⬇ " + name + "  " + t.percent() + "%");
                 }
             }
         } finally {
-            try {
-                Chunk stop = new Chunk(new byte[0]);
-                stop.len = 0;
-                q.put(stop);
-            } catch (InterruptedException ignored) { }
-            try { writer.join(5000); } catch (InterruptedException ignored) { }
-            if (os != null) {
-                try { os.close(); } catch (IOException ignored) { }
+            if (fos != null) {
+                try { fos.close(); } catch (IOException ignored) { }
             }
-            boolean ok = end && diskOk.get();
+            boolean ok = end && diskOk.get() && !canceled;
             try {
                 if (ok) {
                     if (uri != null) {
@@ -628,33 +644,28 @@ public class Net {
                         MediaScannerConnection.scanFile(app,
                                 new String[]{file.getAbsolutePath()}, null, null);
                     }
-                    progress("✅ ترلاسه شو او په Download کې ثبت شو: " + name);
+                    t.state = ST_DONE;
+                    progress("✅ ترلاسه شو: " + name);
                     message("📥 " + name, false);
                 } else {
                     if (uri != null) cr.delete(uri, null, null);
                     if (file != null) file.delete();
-                    if (cancelRequested) {
-                        progress("⏹ فایل لغو شو: " + name);
+                    if (canceled || t.cancelReq) {
+                        t.state = ST_CANCEL;
+                        progress("⏹ لغو شو: " + name);
                     } else {
-                        progress("❌ فایل بشپړ نه شو: " + name);
+                        t.state = ST_FAIL;
+                        progress("❌ بشپړ نه شو: " + name);
                     }
                 }
             } catch (Exception ignored) {
             }
-            transferring = false;
-            transferName = "";
+            fireProgress();
         }
     }
 
     // ---------- helpers ----------
-    private static String pct(long done, long size) {
-        if (size > 0) return (done * 100 / size) + "%";
-        return (done / 1024) + " KB";
-    }
-
     private void status(final boolean c, final String p) {
-        connected = c;
-        peer = p;
         ui.post(() -> {
             for (Listener l : listeners) l.onStatus(c, p);
         });
@@ -672,6 +683,10 @@ public class Net {
         ui.post(() -> {
             for (Listener l : listeners) l.onProgress(t);
         });
+    }
+
+    private void fireProgress() {
+        progress(lastProgress);
     }
 
     private static void closeQuietly(Socket s) {
