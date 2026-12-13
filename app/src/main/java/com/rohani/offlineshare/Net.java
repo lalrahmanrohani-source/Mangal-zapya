@@ -413,7 +413,7 @@ public class Net {
                     byte[] b = text.getBytes(StandardCharsets.UTF_8);
                     p.out.writeByte(T_TEXT);
                     p.out.writeInt(b.length);
-                    p.out(b);
+                    p.out.write(b);
                     p.out.flush();
                 } catch (IOException ignored) { }
             });
