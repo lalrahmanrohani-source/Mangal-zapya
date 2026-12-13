@@ -60,6 +60,8 @@
             android:name=".ScanActivity"
             android:screenOrientation="portrait" />
 
+        <activity android:name=".TransfersActivity" />
+
         <service
             android:name=".KeepService"
             android:foregroundServiceType="dataSync"
