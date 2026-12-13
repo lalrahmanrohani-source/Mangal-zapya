@@ -57,8 +57,9 @@ public class Net {
     private static final int T_PING = 4;
     private static final int T_CTRL = 5;
 
-    private static final int CHUNK = 524288;
-    private static final int SOCK_BUF = 4194304;
+    private static final int CHUNK = 1048576;      // 1 MB
+    private static final int SOCK_BUF = 8388608;   // 8 MB
+    private static final int PIPE = 4;
 
     public interface Listener {
         void onStatus(boolean connected, String peer);
@@ -148,7 +149,7 @@ public class Net {
     private final List<Listener> listeners = new CopyOnWriteArrayList<>();
     private final Map<String, Peer> peers = new ConcurrentHashMap<>();
     private final AtomicLong ids = new AtomicLong(1);
-    private final ArrayBlockingQueue<byte[]> pool = new ArrayBlockingQueue<>(6);
+    private final ArrayBlockingQueue<byte[]> pool = new ArrayBlockingQueue<>(8);
 
     private Context app;
     private boolean started = false;
@@ -568,7 +569,7 @@ public class Net {
             p.out.writeLong(size);
             p.out.flush();
 
-            final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
+            final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(PIPE);
             final InputStream fis = is;
             reader = new Thread(() -> {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
@@ -642,7 +643,7 @@ public class Net {
                 retBuf(c.data);
                 t.done += n;
                 long now = System.currentTimeMillis();
-                if (now - last > 300) {
+                if (now - last > 500) {
                     last = now;
                     progress("⬆ " + name + " → " + p.ip + "  " + t.percent() + "%");
                 }
@@ -711,7 +712,7 @@ public class Net {
 
         final OutputStream fos = os;
         final AtomicBoolean diskOk = new AtomicBoolean(os != null);
-        final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(3);
+        final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(PIPE);
 
         Thread writer = new Thread(() -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
@@ -763,7 +764,7 @@ public class Net {
                     throw new IOException(e);
                 }
                 long now = System.currentTimeMillis();
-                if (now - last > 300) {
+                if (now - last > 500) {
                     last = now;
                     progress("⬇ " + name + "  " + t.percent() + "%");
                 }
