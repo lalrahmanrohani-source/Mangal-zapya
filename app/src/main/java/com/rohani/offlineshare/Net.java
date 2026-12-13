@@ -52,8 +52,8 @@ public class Net {
     private static final int T_CALL = 3;
     private static final int T_PING = 4;
 
-    private static final int CHUNK = 524288;      // 512 KB
-    private static final int SOCK_BUF = 2097152;  // 2 MB
+    private static final int CHUNK = 524288;
+    private static final int SOCK_BUF = 2097152;
 
     public interface Listener {
         void onStatus(boolean connected, String peer);
@@ -83,6 +83,11 @@ public class Net {
 
     public volatile boolean wantConnected = false;
 
+    private volatile boolean cancelRequested = false;
+    public volatile boolean transferring = false;
+    public volatile boolean transferSending = false;
+    public volatile String transferName = "";
+
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
@@ -103,6 +108,23 @@ public class Net {
     public void removeListener(Listener l) { listeners.remove(l); }
     public boolean isConnected() { return connected; }
     public String getPeer() { return peer; }
+
+    // ---------- cancel ----------
+    public void cancelTransfer() {
+        if (!transferring) return;
+        cancelRequested = true;
+        if (!transferSending) {
+            sender.execute(() -> {
+                DataOutputStream o = out;
+                if (o == null) return;
+                try {
+                    o.writeByte(T_CALL);
+                    o.writeUTF("CANCELX");
+                    o.flush();
+                } catch (IOException ignored) { }
+            });
+        }
+    }
 
     private byte[] takeBuf() {
         byte[] b = pool.poll();
@@ -250,6 +272,12 @@ public class Net {
                     receiveFile(in);
                 } else if (type == T_CALL) {
                     final String cmd = in.readUTF();
+                    if (cmd.equals("CANCELX")) {
+                        if (transferring && transferSending) {
+                            cancelRequested = true;
+                        }
+                        continue;
+                    }
                     ui.post(() -> {
                         for (Listener l : listeners) l.onCall(cmd);
                     });
@@ -338,9 +366,12 @@ public class Net {
                 InputStream raw = app.getContentResolver().openInputStream(uri);
                 if (raw == null) throw new IOException("open failed");
                 is = new BufferedInputStream(raw, CHUNK);
-                if (streamFile(o, is, name, size)) {
+                int st = streamFile(o, is, name, size);
+                if (st == 1) {
                     progress("✅ ولېږل شو: " + name);
                     message("📤 " + name, true);
+                } else if (st == 2) {
+                    progress("⏹ لغو شو: " + name);
                 } else {
                     progress("❌ ونه لېږل شو: " + name);
                 }
@@ -364,9 +395,12 @@ public class Net {
             InputStream is = null;
             try {
                 is = new BufferedInputStream(new FileInputStream(f), CHUNK);
-                if (streamFile(o, is, name, size)) {
+                int st = streamFile(o, is, name, size);
+                if (st == 1) {
                     progress("✅ ولېږل شو: " + name);
                     message("📤 " + name, true);
+                } else if (st == 2) {
+                    progress("⏹ لغو شو: " + name);
                 } else {
                     progress("❌ ونه لېږل شو: " + name);
                 }
@@ -380,9 +414,13 @@ public class Net {
         });
     }
 
-    // ---------- stream sender: disk reader + socket writer ----------
-    private boolean streamFile(final DataOutputStream o, final InputStream is,
-                               final String name, final long size) {
+    // ---------- stream sender: 1=ok, 0=fail, 2=cancel ----------
+    private int streamFile(final DataOutputStream o, final InputStream is,
+                           final String name, final long size) {
+        cancelRequested = false;
+        transferring = true;
+        transferSending = true;
+        transferName = name;
         boolean header = false;
         Thread reader = null;
         final AtomicBoolean alive = new AtomicBoolean(true);
@@ -426,19 +464,23 @@ public class Net {
 
             long done = 0, last = 0;
             while (true) {
+                if (cancelRequested) {
+                    try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
+                    return 2;
+                }
                 Chunk c = q.take();
                 int n = c.len;
                 if (n == -1) {
                     retBuf(c.data);
                     o.writeInt(0);
                     o.flush();
-                    return true;
+                    return 1;
                 }
                 if (n == -2) {
                     retBuf(c.data);
                     o.writeInt(-1);
                     o.flush();
-                    return false;
+                    return 0;
                 }
                 o.writeInt(n);
                 o.write(c.data, 0, n);
@@ -454,10 +496,12 @@ public class Net {
             if (header) {
                 try { o.writeInt(-1); o.flush(); } catch (IOException ignored) { }
             }
-            return false;
+            return cancelRequested ? 2 : 0;
         } finally {
             alive.set(false);
             if (reader != null) reader.interrupt();
+            transferring = false;
+            transferName = "";
         }
     }
 
@@ -465,6 +509,11 @@ public class Net {
     private void receiveFile(DataInputStream in) throws IOException {
         String name = in.readUTF().replaceAll("[\\\\/:*?\"<>|]", "_");
         long size = in.readLong();
+
+        cancelRequested = false;
+        transferring = true;
+        transferSending = false;
+        transferName = name;
 
         ContentResolver cr = app.getContentResolver();
         Uri uri = null;
@@ -525,6 +574,7 @@ public class Net {
         writer.start();
 
         boolean end = false;
+        boolean cancelShown = false;
         long done = 0, last = 0;
         try {
             while (true) {
@@ -534,6 +584,16 @@ public class Net {
                 if (n < 0 || n > CHUNK) throw new IOException("bad chunk");
                 Chunk c = new Chunk(takeBuf());
                 in.readFully(c.data, 0, n);
+                if (cancelRequested) {
+                    if (!cancelShown) {
+                        cancelShown = true;
+                        progress("⏹ لغو کېږي...");
+                    }
+                    diskOk.set(false);
+                    retBuf(c.data);
+                    done += n;
+                    continue;
+                }
                 c.len = n;
                 try {
                     q.put(c);
@@ -573,10 +633,16 @@ public class Net {
                 } else {
                     if (uri != null) cr.delete(uri, null, null);
                     if (file != null) file.delete();
-                    progress("❌ فایل بشپړ نه شو: " + name);
+                    if (cancelRequested) {
+                        progress("⏹ فایل لغو شو: " + name);
+                    } else {
+                        progress("❌ فایل بشپړ نه شو: " + name);
+                    }
                 }
             } catch (Exception ignored) {
             }
+            transferring = false;
+            transferName = "";
         }
     }
 
