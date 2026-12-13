@@ -218,7 +218,7 @@ public class TransfersActivity extends Activity implements Net.Listener {
         r.addView(info);
 
         TextView detail = new TextView(this);
-        detail.setText(stateText(t) + " • " + human(t.done) + " / " + human(t.size)
+        detail.setText(stateText(t.state) + " • " + human(t.done) + " / " + human(t.size)
                 + (t.peer.isEmpty() ? "" : " • " + t.peer));
         detail.setTextSize(12);
         detail.setTextColor(0xFF777777);
