@@ -11,6 +11,7 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
@@ -57,8 +58,8 @@ public class Net {
     private static final int T_PING = 4;
     private static final int T_CTRL = 5;
 
-    private static final int CHUNK = 1048576;      // 1 MB
-    private static final int SOCK_BUF = 8388608;   // 8 MB
+    private static final int CHUNK = 1048576;
+    private static final int SOCK_BUF = 8388608;
     private static final int PIPE = 4;
 
     public interface Listener {
@@ -95,6 +96,7 @@ public class Net {
         public volatile int state = ST_QUEUED;
         public volatile boolean pauseReq = false;
         public volatile boolean cancelReq = false;
+        public volatile long startTime = 0;
 
         Transfer(long id, int dir, String name, long size, String peer) {
             this.id = id;
@@ -108,6 +110,12 @@ public class Net {
             if (size <= 0) return 0;
             int p = (int) (done * 100 / size);
             return Math.min(p, 100);
+        }
+
+        public double speedMBs() {
+            long el = System.currentTimeMillis() - startTime;
+            if (el < 500 || done <= 0) return 0;
+            return done / 1048576.0 / (el / 1000.0);
         }
 
         public boolean active() {
@@ -157,6 +165,7 @@ public class Net {
     private volatile String lastPeer = "";
     private volatile boolean reconnecting = false;
     private WifiManager.WifiLock wifiLock;
+    private PowerManager.WakeLock screenLock;
 
     public void addListener(Listener l) { listeners.add(l); }
     public void removeListener(Listener l) { listeners.remove(l); }
@@ -174,6 +183,14 @@ public class Net {
         }
         if (sz <= 0) return 0;
         return (int) Math.min(dn * 100 / sz, 100);
+    }
+
+    public double overallSpeedMBs() {
+        double s = 0;
+        for (Transfer t : transfers) {
+            if (t.state == ST_RUN) s += t.speedMBs();
+        }
+        return s;
     }
 
     // ---------- buffer pool ----------
@@ -195,7 +212,7 @@ public class Net {
         return false;
     }
 
-    // ---------- wifi lock ----------
+    // ---------- locks ----------
     private void acquireWifiLock() {
         if (wifiLock != null || app == null) return;
         try {
@@ -220,6 +237,25 @@ public class Net {
         if (wifiLock != null) {
             try { wifiLock.release(); } catch (Exception ignored) { }
             wifiLock = null;
+        }
+    }
+
+    private void holdScreen() {
+        if (screenLock != null || app == null) return;
+        try {
+            PowerManager pm = (PowerManager) app.getApplicationContext()
+                    .getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return;
+            screenLock = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    | PowerManager.ON_AFTER_RELEASE, "mz:screen");
+            screenLock.acquire(10 * 60 * 1000L);
+        } catch (Exception ignored) { }
+    }
+
+    private void releaseScreen() {
+        if (screenLock != null) {
+            try { screenLock.release(); } catch (Exception ignored) { }
+            screenLock = null;
         }
     }
 
@@ -346,7 +382,7 @@ public class Net {
     private boolean tryConnect(String ip) {
         Socket s = new Socket();
         try {
-            s.connect(new InetSocketAddress(ip, PORT), 3000);
+            s.connect(new InetSocketAddress(ip, PORT), 2000);
             addPeer(s);
             return true;
         } catch (Exception e) {
@@ -364,7 +400,7 @@ public class Net {
                     progress("✅ بیا وصل شو");
                     break;
                 }
-                try { Thread.sleep(3000); } catch (InterruptedException ignored) { }
+                try { Thread.sleep(2000); } catch (InterruptedException ignored) { }
             }
             reconnecting = false;
         }).start();
@@ -377,6 +413,7 @@ public class Net {
         }
         if (app != null) KeepService.stop(app);
         releaseWifiLock();
+        releaseScreen();
         peer = "";
         status(false, "");
     }
@@ -414,6 +451,7 @@ public class Net {
         if (peers.isEmpty()) {
             status(false, "");
             releaseWifiLock();
+            releaseScreen();
             if (wantConnected && !p.ip.isEmpty()) {
                 lastPeer = p.ip;
                 autoReconnect();
@@ -424,7 +462,7 @@ public class Net {
     }
 
     private void readLoop(Peer p) {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         try {
             long lastAlive = System.currentTimeMillis();
             while (true) {
@@ -466,7 +504,7 @@ public class Net {
         }
     }
 
-    // ---------- send text / call (to all peers) ----------
+    // ---------- send text / call ----------
     public void sendText(final String text) {
         if (peers.isEmpty()) { progress("وصل نه یاست"); return; }
         for (Peer p : peers.values()) {
@@ -495,7 +533,7 @@ public class Net {
         }
     }
 
-    // ---------- send file to all peers ----------
+    // ---------- send file ----------
     public void sendFile(final Uri uri) {
         if (peers.isEmpty()) { progress("وصل نه یاست"); return; }
 
@@ -543,9 +581,9 @@ public class Net {
         InputStream open() throws IOException;
     }
 
-    // ---------- pipelined sender: reader thread + socket writer ----------
+    // ---------- pipelined sender ----------
     private void sendOne(Peer p, String name, long size, Opener opener) {
-        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
         Transfer t = new Transfer(ids.getAndIncrement(), DIR_SEND, name, size, p.ip);
         transfers.add(t);
         if (!peers.containsKey(p.ip)) {
@@ -554,6 +592,8 @@ public class Net {
             return;
         }
         t.state = ST_RUN;
+        t.startTime = System.currentTimeMillis();
+        holdScreen();
         fireProgress();
 
         InputStream is = null;
@@ -572,7 +612,8 @@ public class Net {
             final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(PIPE);
             final InputStream fis = is;
             reader = new Thread(() -> {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+                android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
                 try {
                     while (true) {
                         Chunk c = new Chunk(takeBuf());
@@ -645,7 +686,8 @@ public class Net {
                 long now = System.currentTimeMillis();
                 if (now - last > 500) {
                     last = now;
-                    progress("⬆ " + name + " → " + p.ip + "  " + t.percent() + "%");
+                    progress("⬆ " + name + "  " + t.percent() + "%  "
+                            + String.format(Locale.US, "%.1f MB/s", t.speedMBs()));
                 }
             }
         } catch (Exception e) {
@@ -667,7 +709,7 @@ public class Net {
         }
     }
 
-    // ---------- pipelined receive: socket reader + disk writer ----------
+    // ---------- pipelined receive ----------
     private void receiveFile(Peer p, DataInputStream in) throws IOException {
         long id = in.readLong();
         String name = in.readUTF().replaceAll("[\\\\/:*?\"<>|]", "_");
@@ -675,7 +717,9 @@ public class Net {
 
         Transfer t = new Transfer(id, DIR_RECV, name, size, p.ip);
         t.state = ST_RUN;
+        t.startTime = System.currentTimeMillis();
         transfers.add(t);
+        holdScreen();
         fireProgress();
 
         ContentResolver cr = app.getContentResolver();
@@ -715,7 +759,7 @@ public class Net {
         final ArrayBlockingQueue<Chunk> q = new ArrayBlockingQueue<>(PIPE);
 
         Thread writer = new Thread(() -> {
-            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
             try {
                 while (true) {
                     Chunk c = q.take();
@@ -766,7 +810,8 @@ public class Net {
                 long now = System.currentTimeMillis();
                 if (now - last > 500) {
                     last = now;
-                    progress("⬇ " + name + "  " + t.percent() + "%");
+                    progress("⬇ " + name + "  " + t.percent() + "%  "
+                            + String.format(Locale.US, "%.1f MB/s", t.speedMBs()));
                 }
             }
         } finally {
