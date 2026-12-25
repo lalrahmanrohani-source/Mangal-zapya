@@ -28,7 +28,7 @@ public class TransfersActivity extends Activity implements Net.Listener {
         @Override
         public void run() {
             rebuild();
-            if (!isFinishing()) ui.postDelayed(this, 1000);
+            if (!isFinishing()) ui.postDelayed(this, 500);
         }
     };
 
@@ -65,7 +65,6 @@ public class TransfersActivity extends Activity implements Net.Listener {
 
         back.setOnClickListener(v -> finish());
 
-        // ----- overall progress card -----
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -142,9 +141,12 @@ public class TransfersActivity extends Activity implements Net.Listener {
         for (Net.Transfer t : Net.get().transfers) {
             if (t.active()) anyActive = true;
         }
-        overallText.setText(anyActive
-                ? "ټولیز پرمختګ: " + op + "%"
-                : "هیڅ فعال انتقال نشته");
+        if (anyActive) {
+            overallText.setText(String.format(Locale.US,
+                    "ټولیز پرمختګ: %d%%   •   %.1f MB/s", op, Net.get().overallSpeedMBs()));
+        } else {
+            overallText.setText("هیڅ فعال انتقال نشته");
+        }
         overallBar.setProgress(op);
 
         list.removeAllViews();
@@ -217,15 +219,17 @@ public class TransfersActivity extends Activity implements Net.Listener {
         info.setOrientation(LinearLayout.HORIZONTAL);
         r.addView(info);
 
+        String speed = (t.state == Net.ST_RUN)
+                ? String.format(Locale.US, " • %.1f MB/s", t.speedMBs()) : "";
         TextView detail = new TextView(this);
         detail.setText(stateText(t.state) + " • " + human(t.done) + " / " + human(t.size)
+                + speed
                 + (t.peer.isEmpty() ? "" : " • " + t.peer));
         detail.setTextSize(12);
         detail.setTextColor(0xFF777777);
         info.addView(detail, new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        // ----- buttons -----
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
         btns.setGravity(Gravity.END);
